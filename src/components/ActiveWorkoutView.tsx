@@ -21,6 +21,7 @@ import type {
   AppSettings,
   CompletedSession,
   ExerciseDef,
+  LoadType,
   LoggedSet,
   WorkoutExerciseLog,
 } from '../types';
@@ -31,10 +32,19 @@ import {
   calculateE1RM,
   formatRpe,
   generateMachineWarmups,
+  hasOvershotTopRpe,
   suggestTargetWeight,
 } from '../utils/rpeMath';
-import { computeLivePacing, formatClock } from '../utils/pacing';
-import { getLatestE1rmForExercise, shouldPromptPhase1Gate } from '../utils/workoutFactory';
+import {
+  computeLivePacing,
+  findTrimmableSetTarget,
+  formatClock,
+} from '../utils/pacing';
+import {
+  getLastUsedWeightForExercise,
+  getLatestE1rmForExercise,
+  shouldPromptPhase1Gate,
+} from '../utils/workoutFactory';
 import { playFinishChime, playRestDoneChime, unlockAudio } from '../utils/audio';
 import {
   FinishSessionSheet,
@@ -44,9 +54,51 @@ import {
 } from './WorkoutSheets';
 
 const RPE_CHOICES = [4, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10];
+const STALE_CHIME_THRESHOLD_MS = 10_000;
+
+function hasActiveRemainingSets(
+  exercises: WorkoutExerciseLog[],
+  completedIsBonus: boolean,
+  bonusExpanded: boolean
+): boolean {
+  const coreRemaining = exercises
+    .filter((ex) => !ex.isBonus)
+    .some((ex) => ex.sets.some((s) => !s.completed && !s.skipped));
+  if (coreRemaining) return true;
+  if (completedIsBonus || bonusExpanded) {
+    return exercises
+      .filter((ex) => ex.isBonus)
+      .some((ex) => ex.sets.some((s) => !s.completed && !s.skipped));
+  }
+  return false;
+}
+
+function formatWeightPillLabel(weight: number | null, loadType: LoadType): string {
+  if (loadType === 'bw' || loadType === 'bw_plus') {
+    return weight !== null && weight > 0 ? `${weight} lb` : 'BW';
+  }
+  if (weight !== null) {
+    return `${weight} lb`;
+  }
+  return loadType === 'assisted' ? 'Set pin' : 'Set lb';
+}
+
+function getWarmupStripHeading(loadType: LoadType): string {
+  switch (loadType) {
+    case 'assisted':
+      return 'Express Assisted Warm-Up (30s rest · more pin = easier)';
+    case 'db_per_hand':
+      return 'Express DB Warm-Up (30s rest · excluded from e1RM)';
+    case 'bw_plus':
+      return 'Express BW+ Warm-Up (30s rest · excluded from e1RM)';
+    default:
+      return 'Express Pin/Sled Warm-Up (30s rest · excluded from e1RM)';
+  }
+}
 
 interface ActiveWorkoutViewProps {
   draft: ActiveWorkoutDraft;
+  cursorWeek?: number;
   sessions: CompletedSession[];
   settings: AppSettings;
   onUpdateDraft: (next: ActiveWorkoutDraft) => void;
@@ -65,6 +117,7 @@ interface ActiveWorkoutViewProps {
 
 export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
   draft,
+  cursorWeek,
   sessions,
   settings,
   onUpdateDraft,
@@ -75,25 +128,35 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [editingSetKey, setEditingSetKey] = useState<string | null>(null);
+  const [weightDraft, setWeightDraft] = useState<string>('');
   const [swapExIdx, setSwapExIdx] = useState<number | null>(null);
   const [cuesExercise, setCuesExercise] = useState<ExerciseDef | null>(null);
   const [showRpeGuide, setShowRpeGuide] = useState(false);
   const [showFinish, setShowFinish] = useState(false);
-  const [overshootMap, setOvershootMap] = useState<Record<string, boolean>>({});
 
-  // Timestamp-based floating rest timer (stays accurate when iPhone locks)
-  const [restEndMs, setRestEndMs] = useState<number | null>(null);
-  const [restTotalSec, setRestTotalSec] = useState<number>(75);
-  const [restLabel, setRestLabel] = useState<string>('Rest');
-  const restAlertedRef = useRef(false);
-  const budgetAlertedRef = useRef(false);
+  // Rest timer persisted on ActiveWorkoutDraft so exiting & resuming preserves it
+  const restEndMs = draft.restEndMs ?? null;
+  const restTotalSec = draft.restTotalSec ?? 75;
+  const restLabel = draft.restLabel ?? 'Rest';
+
+  // Track which restEndMs timestamp already alerted (pre-suppress if resumed >10s stale)
+  const lastAlertedRestEndMsRef = useRef<number | null>(
+    draft.restEndMs && Date.now() - draft.restEndMs > STALE_CHIME_THRESHOLD_MS
+      ? draft.restEndMs
+      : null
+  );
+  const budgetAlertedRef = useRef<boolean>(Boolean(draft.budgetAlerted));
+
+  useEffect(() => {
+    budgetAlertedRef.current = Boolean(draft.budgetAlerted);
+  }, [draft.sessionId, draft.budgetAlerted]);
 
   const prescription = useMemo(
     () => getDayPrescription(draft.week, draft.day),
     [draft.week, draft.day]
   );
 
-  // Tick every 500ms when workout or rest timer is active
+  // Tick every 500ms while workout view is active
   useEffect(() => {
     const id = window.setInterval(() => {
       setNowMs(Date.now());
@@ -106,46 +169,120 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     [draft.exercises, draft.phase, draft.startedAt, nowMs]
   );
 
-  // Play chime when rest timer finishes
+  const trimTarget = useMemo(
+    () => (pacing.suggestTrimSet ? findTrimmableSetTarget(draft.exercises) : null),
+    [pacing.suggestTrimSet, draft.exercises]
+  );
+
+  // Play chime when rest timer finishes (suppress if expired >10s ago while backgrounded)
   const restRemainingSec = restEndMs ? Math.max(0, Math.ceil((restEndMs - nowMs) / 1000)) : 0;
   useEffect(() => {
-    if (restEndMs && restRemainingSec === 0 && !restAlertedRef.current) {
-      restAlertedRef.current = true;
-      playRestDoneChime(settings.soundEnabled);
+    if (!restEndMs) return;
+    if (restRemainingSec === 0 && lastAlertedRestEndMsRef.current !== restEndMs) {
+      lastAlertedRestEndMsRef.current = restEndMs;
+      if (Date.now() - restEndMs <= STALE_CHIME_THRESHOLD_MS) {
+        playRestDoneChime(settings.soundEnabled);
+      }
     }
   }, [restEndMs, restRemainingSec, settings.soundEnabled]);
 
-  // Play subtle chime once when 30:00 budget is reached
+  // Play subtle chime once when 30:00 budget is reached (persisted on draft so exit/resume doesn't re-chime)
   useEffect(() => {
-    if (draft.startedAt && pacing.overtimeSec > 0 && !budgetAlertedRef.current) {
+    if (
+      draft.startedAt &&
+      pacing.overtimeSec > 0 &&
+      !draft.budgetAlerted &&
+      !budgetAlertedRef.current
+    ) {
       budgetAlertedRef.current = true;
-      playFinishChime(settings.soundEnabled);
+      if (pacing.overtimeSec <= 10) {
+        playFinishChime(settings.soundEnabled);
+      }
+      onUpdateDraft({ ...draft, budgetAlerted: true });
     }
-  }, [draft.startedAt, pacing.overtimeSec, settings.soundEnabled]);
+  }, [draft, pacing.overtimeSec, settings.soundEnabled, onUpdateDraft]);
 
-  const ensureClockStarted = (base: ActiveWorkoutDraft): ActiveWorkoutDraft => {
+  const ensureClockStarted = (
+    base: ActiveWorkoutDraft,
+    now: number = Date.now()
+  ): ActiveWorkoutDraft => {
     unlockAudio();
     if (base.startedAt) return base;
-    return { ...base, startedAt: Date.now() };
+    setNowMs(now);
+    return { ...base, startedAt: now };
   };
 
-  const triggerRest = (seconds: number, label: string) => {
-    restAlertedRef.current = false;
-    setRestTotalSec(seconds);
-    setRestLabel(label);
-    setRestEndMs(Date.now() + seconds * 1000);
+  const withRestStarted = (
+    base: ActiveWorkoutDraft,
+    seconds: number,
+    label: string,
+    now: number = Date.now()
+  ): ActiveWorkoutDraft => {
+    setNowMs(now);
+    return {
+      ...base,
+      restEndMs: now + seconds * 1000,
+      restTotalSec: seconds,
+      restLabel: label,
+    };
+  };
+
+  const dismissRest = () => {
+    onUpdateDraft({
+      ...draft,
+      restEndMs: null,
+    });
   };
 
   const adjustRest = (deltaSec: number) => {
     if (!restEndMs) return;
-    const nextEnd = Math.max(Date.now() + 1000, restEndMs + deltaSec * 1000);
-    setRestEndMs(nextEnd);
-    setRestTotalSec((t) => Math.max(15, t + deltaSec));
-    restAlertedRef.current = false;
+    unlockAudio();
+    const now = Date.now();
+    // If already at 0:00 and user taps -15s, dismiss cleanly instead of re-arming a 1s chime
+    if (deltaSec < 0 && restEndMs <= now) {
+      dismissRest();
+      return;
+    }
+    const anchor = Math.max(now, restEndMs);
+    const nextEnd = anchor + deltaSec * 1000;
+    if (deltaSec < 0 && nextEnd <= now) {
+      dismissRest();
+      return;
+    }
+    const nextRemainingSec = Math.max(1, Math.ceil((nextEnd - now) / 1000));
+    const nextTotalSec =
+      restEndMs <= now && deltaSec > 0
+        ? deltaSec
+        : Math.max(nextRemainingSec, restTotalSec + deltaSec);
+    setNowMs(now);
+    onUpdateDraft({
+      ...draft,
+      restEndMs: nextEnd,
+      restTotalSec: Math.max(15, nextTotalSec),
+    });
+  };
+
+  const toggleEditingSet = (exIdx: number, setIdx: number) => {
+    const setKey = `${exIdx}-${setIdx}`;
+    if (editingSetKey === setKey) {
+      setEditingSetKey(null);
+      return;
+    }
+    const currentWeight = draft.exercises[exIdx]?.sets[setIdx]?.weight;
+    setWeightDraft(
+      currentWeight !== null &&
+        currentWeight !== undefined &&
+        Number.isFinite(currentWeight)
+        ? String(currentWeight)
+        : ''
+    );
+    setEditingSetKey(setKey);
   };
 
   const handleToggleWarmup = (exIdx: number, wuIdx: number) => {
-    const started = ensureClockStarted(draft);
+    const now = Date.now();
+    const started = ensureClockStarted(draft, now);
+    const targetEx = started.exercises[exIdx];
     const nextExercises = started.exercises.map((ex, i) => {
       if (i !== exIdx) return ex;
       const nextWarmups = ex.warmups.map((w, j) =>
@@ -155,66 +292,77 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     });
 
     const justCompleted = !draft.exercises[exIdx].warmups[wuIdx].completed;
-    onUpdateDraft({ ...started, exercises: nextExercises });
-    if (justCompleted) {
-      triggerRest(30, 'Warm-Up Rest');
+    let nextDraft: ActiveWorkoutDraft = { ...started, exercises: nextExercises };
+    if (
+      justCompleted &&
+      hasActiveRemainingSets(nextExercises, targetEx.isBonus, nextDraft.bonusExpanded)
+    ) {
+      nextDraft = withRestStarted(nextDraft, 30, 'Warm-Up Rest', now);
     }
+    onUpdateDraft(nextDraft);
   };
 
   const handleToggleSetComplete = (exIdx: number, setIdx: number) => {
-    const started = ensureClockStarted(draft);
+    const now = Date.now();
+    const started = ensureClockStarted(draft, now);
     const ex = started.exercises[exIdx];
     const targetSet = ex.sets[setIdx];
     const nowCompleted = !targetSet.completed;
 
     let updatedSets: LoggedSet[] = ex.sets.map((s, j) => {
       if (j !== setIdx) return s;
-      const w = s.weight ?? (ex.loadType === 'bw' ? 0 : null);
+      const w =
+        s.weight ?? (ex.loadType === 'bw' || ex.loadType === 'bw_plus' ? 0 : null);
       return {
         ...s,
         weight: w,
         completed: nowCompleted,
         skipped: false,
-        e1rm: nowCompleted ? calculateE1RM(w, s.reps, s.rpe) : null,
+        e1rm: nowCompleted ? calculateE1RM(w, s.reps, s.rpe, ex.loadType) : null,
       };
     });
 
-    let overshot = false;
     if (nowCompleted) {
       const auto = autoregulateRemainingSets(updatedSets, setIdx, ex.loadType);
       updatedSets = auto.sets;
-      overshot = auto.overshotTopRpe;
     }
-
-    setOvershootMap((prev) => ({ ...prev, [ex.slotId]: overshot }));
 
     const nextExercises = started.exercises.map((item, i) =>
       i === exIdx ? { ...item, sets: updatedSets } : item
     );
 
-    const nextDraft: ActiveWorkoutDraft = {
+    let nextDraft: ActiveWorkoutDraft = {
       ...started,
       exercises: nextExercises,
     };
 
+    if (nowCompleted) {
+      const hasRemaining = hasActiveRemainingSets(
+        nextExercises,
+        ex.isBonus,
+        nextDraft.bonusExpanded
+      );
+      if (hasRemaining) {
+        const nextPacing = computeLivePacing(
+          nextExercises,
+          draft.phase,
+          nextDraft.startedAt,
+          now
+        );
+        const restSec = ex.isSupersetPair ? 35 : nextPacing.recommendedRestSec;
+        const label = ex.isSupersetPair
+          ? 'Superset Switch'
+          : nextPacing.restTrimmed
+          ? 'Rest (Auto-Tightened)'
+          : 'Rest';
+        nextDraft = withRestStarted(nextDraft, restSec, label, now);
+      } else if (nextDraft.restEndMs) {
+        nextDraft = { ...nextDraft, restEndMs: null };
+      }
+    }
+
     onUpdateDraft(nextDraft);
     setEditingSetKey(null);
-
-    if (nowCompleted) {
-      const nextPacing = computeLivePacing(
-        nextExercises,
-        draft.phase,
-        nextDraft.startedAt,
-        Date.now()
-      );
-      const restSec = ex.isSupersetPair ? 35 : nextPacing.recommendedRestSec;
-      const label = ex.isSupersetPair
-        ? 'Superset Switch'
-        : nextPacing.restTrimmed
-        ? 'Rest (Auto-Tightened)'
-        : 'Rest';
-      triggerRest(restSec, label);
-    }
   };
 
   const handleEditSetField = (
@@ -230,9 +378,14 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
         const merged = { ...s, ...patch };
         if (patch.skipped) {
           merged.completed = false;
-        }
-        if (merged.completed) {
-          merged.e1rm = calculateE1RM(merged.weight, merged.reps, merged.rpe);
+          merged.e1rm = null;
+        } else if (merged.completed) {
+          merged.e1rm = calculateE1RM(
+            merged.weight,
+            merged.reps,
+            merged.rpe,
+            ex.loadType
+          );
         }
         return merged;
       });
@@ -245,6 +398,50 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     onUpdateDraft({ ...started, exercises: nextExercises });
   };
 
+  const applyWeightDelta = (exIdx: number, setIdx: number, delta: number) => {
+    const current = draft.exercises[exIdx]?.sets[setIdx]?.weight;
+    const base =
+      current !== null && current !== undefined && Number.isFinite(current)
+        ? current
+        : 0;
+    const nextWeight = Math.max(0, Math.round((base + delta) * 100) / 100);
+    setWeightDraft(String(nextWeight));
+    handleEditSetField(exIdx, setIdx, { weight: nextWeight });
+  };
+
+  const handleWeightDraftChange = (exIdx: number, setIdx: number, raw: string) => {
+    const normalized = raw.replace(/,/g, '.');
+    if (!/^\d*\.?\d*$/.test(normalized)) {
+      return;
+    }
+    setWeightDraft(normalized);
+    if (normalized === '') {
+      handleEditSetField(exIdx, setIdx, { weight: null });
+      return;
+    }
+    if (normalized === '.' || normalized.endsWith('.')) {
+      return;
+    }
+    const parsed = Number(normalized);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      handleEditSetField(exIdx, setIdx, { weight: parsed });
+    }
+  };
+
+  const handleWeightDraftBlur = (exIdx: number, setIdx: number) => {
+    const trimmed = weightDraft.trim().replace(/,/g, '.');
+    if (trimmed === '' || trimmed === '.') {
+      setWeightDraft('');
+      handleEditSetField(exIdx, setIdx, { weight: null });
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      setWeightDraft(String(parsed));
+      handleEditSetField(exIdx, setIdx, { weight: parsed });
+    }
+  };
+
   const handleAddSet = (exIdx: number) => {
     const ex = draft.exercises[exIdx];
     const last = ex.sets[ex.sets.length - 1];
@@ -253,7 +450,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       setNumber: ex.sets.length + 1,
       targetReps: last?.targetReps ?? 8,
       targetRpe: last?.targetRpe ?? 7,
-      weight: last?.weight ?? null,
+      weight: last?.weight ?? (ex.loadType === 'bw' ? 0 : null),
       reps: last?.reps ?? 8,
       rpe: last?.targetRpe ?? 7,
       completed: false,
@@ -274,24 +471,40 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
   };
 
   const handleTrimOneSetForPace = () => {
-    // Find the last core exercise with >= 2 unlogged sets and skip its final unlogged set
-    const nextExercises = [...draft.exercises];
-    for (let i = nextExercises.length - 1; i >= 0; i--) {
-      const ex = nextExercises[i];
-      if (ex.isBonus) continue;
-      const unloggedIndices = ex.sets
-        .map((s, idx) => (!s.completed && !s.skipped ? idx : -1))
-        .filter((idx) => idx >= 0);
-      if (unloggedIndices.length >= 2) {
-        const dropIdx = unloggedIndices[unloggedIndices.length - 1];
-        nextExercises[i] = {
-          ...ex,
-          sets: ex.sets.map((s, j) => (j === dropIdx ? { ...s, skipped: true } : s)),
-        };
-        onUpdateDraft({ ...draft, exercises: nextExercises });
-        return;
-      }
+    const target = findTrimmableSetTarget(draft.exercises);
+    if (!target) return;
+
+    const nextExercises = draft.exercises.map((ex, exIdx) => {
+      const skipPrimary = exIdx === target.exerciseIndex;
+      const skipPaired =
+        target.pairedTarget !== undefined &&
+        exIdx === target.pairedTarget.exerciseIndex;
+      if (!skipPrimary && !skipPaired) return ex;
+
+      return {
+        ...ex,
+        sets: ex.sets.map((s, sIdx) => {
+          if (
+            (skipPrimary && sIdx === target.setIndex) ||
+            (skipPaired && sIdx === target.pairedTarget?.setIndex)
+          ) {
+            return { ...s, skipped: true, completed: false, e1rm: null };
+          }
+          return s;
+        }),
+      };
+    });
+
+    if (
+      editingSetKey === `${target.exerciseIndex}-${target.setIndex}` ||
+      (target.pairedTarget &&
+        editingSetKey ===
+          `${target.pairedTarget.exerciseIndex}-${target.pairedTarget.setIndex}`)
+    ) {
+      setEditingSetKey(null);
     }
+
+    onUpdateDraft({ ...draft, exercises: nextExercises });
   };
 
   const applyExerciseSwap = (
@@ -300,29 +513,131 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     scope: 'session' | 'phase'
   ) => {
     const target = draft.exercises[exIdx];
+    if (!target) return;
+
     if (scope === 'phase') {
       onSaveOverride(draft.phase, target.slotId, newDef.id);
     }
 
-    const latestE1rm = getLatestE1rmForExercise(newDef.id, sessions);
-    const nextSets = target.sets.map((s) => {
-      if (s.completed) return s;
-      const suggested = suggestTargetWeight(
-        latestE1rm,
-        s.targetReps,
-        s.targetRpe,
-        newDef.loadType
+    setEditingSetKey(null);
+
+    // If re-selecting the already active exercise, preserve current sets/weights
+    if (newDef.id === target.exerciseId) {
+      return;
+    }
+
+    const latestE1rm =
+      newDef.loadType === 'assisted' || newDef.loadType === 'bw'
+        ? null
+        : getLatestE1rmForExercise(newDef.id, sessions);
+    const lastAssistedWeight =
+      newDef.loadType === 'assisted'
+        ? getLastUsedWeightForExercise(newDef.id, sessions)
+        : null;
+
+    const computeSuggestedForSet = (s: Pick<LoggedSet, 'targetReps' | 'targetRpe'>) =>
+      newDef.loadType === 'assisted'
+        ? lastAssistedWeight
+        : suggestTargetWeight(latestE1rm, s.targetReps, s.targetRpe, newDef.loadType);
+
+    const hasCompleted = target.sets.some((s) => s.completed);
+
+    if (hasCompleted) {
+      // Split the slot: freeze original log with ONLY completed sets & completed warmups
+      const completedSets = target.sets.filter((s) => s.completed);
+      const frozenOriginal: WorkoutExerciseLog = {
+        ...target,
+        warmups: target.warmups.filter((w) => w.completed),
+        sets: completedSets,
+      };
+
+      const remainingSource = target.sets.filter((s) => !s.completed);
+      const stamp = Date.now();
+      let swappedSets: LoggedSet[];
+
+      if (remainingSource.length > 0) {
+        swappedSets = remainingSource.map((s, idx) => {
+          const suggested = computeSuggestedForSet(s);
+          return {
+            ...s,
+            id: `${target.slotId}-swap-${stamp}-${idx + 1}-${Math.random()
+              .toString(36)
+              .slice(2, 6)}`,
+            setNumber: idx + 1,
+            suggestedWeight: suggested,
+            weight: newDef.loadType === 'bw' ? 0 : suggested,
+            e1rm: null,
+          };
+        });
+      } else {
+        // Edge case: all sets were already completed; create 1 fresh set for the new movement
+        const template = target.sets[target.sets.length - 1];
+        const targetReps = template?.targetReps ?? 8;
+        const targetRpe = template?.targetRpe ?? 7;
+        const suggested = computeSuggestedForSet({ targetReps, targetRpe });
+        swappedSets = [
+          {
+            id: `${target.slotId}-swap-${stamp}-1-${Math.random()
+              .toString(36)
+              .slice(2, 6)}`,
+            setNumber: 1,
+            targetReps,
+            targetRpe,
+            weight: newDef.loadType === 'bw' ? 0 : suggested,
+            reps: targetReps,
+            rpe: targetRpe,
+            completed: false,
+            suggestedWeight: suggested,
+            e1rm: null,
+          },
+        ];
+      }
+
+      const firstUnlogged = swappedSets.find((s) => !s.skipped) ?? swappedSets[0];
+      const nextWarmups = generateMachineWarmups(
+        firstUnlogged?.suggestedWeight ?? lastAssistedWeight,
+        firstUnlogged?.targetReps ?? 8,
+        draft.phase,
+        newDef.loadType,
+        target.isBonus,
+        Boolean(target.isSupersetPair)
       );
+
+      const replacementLog: WorkoutExerciseLog = {
+        ...target,
+        exerciseId: newDef.id,
+        exerciseName: newDef.name,
+        loadType: newDef.loadType,
+        painFlag: false,
+        warmups: nextWarmups,
+        sets: swappedSets,
+      };
+
+      const nextExercises = [
+        ...draft.exercises.slice(0, exIdx),
+        frozenOriginal,
+        replacementLog,
+        ...draft.exercises.slice(exIdx + 1),
+      ];
+      onUpdateDraft({ ...draft, exercises: nextExercises });
+      return;
+    }
+
+    // 0 sets completed: swap in place and reset painFlag
+    const nextSets = target.sets.map((s) => {
+      const suggested = computeSuggestedForSet(s);
       return {
         ...s,
         suggestedWeight: suggested,
         weight: newDef.loadType === 'bw' ? 0 : suggested,
+        e1rm: null,
       };
     });
 
+    const firstUnlogged = nextSets.find((s) => !s.skipped) ?? nextSets[0];
     const nextWarmups = generateMachineWarmups(
-      nextSets[0]?.suggestedWeight ?? null,
-      nextSets[0]?.targetReps ?? 8,
+      firstUnlogged?.suggestedWeight ?? lastAssistedWeight,
+      firstUnlogged?.targetReps ?? 8,
       draft.phase,
       newDef.loadType,
       target.isBonus,
@@ -336,6 +651,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
             exerciseId: newDef.id,
             exerciseName: newDef.name,
             loadType: newDef.loadType,
+            painFlag: false,
             warmups: nextWarmups,
             sets: nextSets,
           }
@@ -361,12 +677,22 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
 
   const renderExerciseCard = (ex: WorkoutExerciseLog, exIdx: number) => {
     const def = getExerciseById(ex.exerciseId, settings.customExercises);
-    const completedE1rms = ex.sets
-      .filter((s) => s.completed && s.e1rm)
-      .map((s) => s.e1rm as number);
+    const supportsE1rm = ex.loadType !== 'bw' && ex.loadType !== 'assisted';
+    const completedE1rms = supportsE1rm
+      ? ex.sets
+          .filter((s) => s.completed && typeof s.e1rm === 'number' && s.e1rm > 0)
+          .map((s) => s.e1rm as number)
+      : [];
     const bestSessionE1rm =
       completedE1rms.length > 0 ? Math.max(...completedE1rms) : null;
-    const prevE1rm = getLatestE1rmForExercise(ex.exerciseId, sessions);
+    const prevE1rm = supportsE1rm
+      ? getLatestE1rmForExercise(ex.exerciseId, sessions)
+      : null;
+    const prevAssistPin =
+      ex.loadType === 'assisted'
+        ? getLastUsedWeightForExercise(ex.exerciseId, sessions)
+        : null;
+    const overshotTopRpe = hasOvershotTopRpe(ex.sets);
 
     return (
       <section
@@ -383,7 +709,13 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                 <span className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
                   {ex.label}
                 </span>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-[#20242e] text-gray-300 border border-[#2f3646]">
+                <span
+                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
+                    ex.loadType === 'assisted'
+                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                      : 'bg-[#20242e] text-gray-300 border-[#2f3646]'
+                  }`}
+                >
                   {LOAD_TYPE_LABELS[ex.loadType].short}
                 </span>
               </div>
@@ -391,18 +723,24 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                 {ex.exerciseName}
               </h2>
               <div className="flex items-center gap-3 mt-1 text-[11px] text-gray-400 tnum">
-                {bestSessionE1rm ? (
+                {ex.loadType === 'assisted' ? (
+                  <span className="text-sky-300/90">
+                    {prevAssistPin !== null
+                      ? `Prev pin: ${prevAssistPin} lb · Lower pin = stronger`
+                      : 'Assisted · Lower pin = stronger'}
+                  </span>
+                ) : ex.loadType === 'bw' ? (
+                  <span>Bodyweight movement</span>
+                ) : bestSessionE1rm ? (
                   <span className="text-emerald-400 font-semibold">
                     Today e1RM: {bestSessionE1rm} lb
                   </span>
                 ) : prevE1rm ? (
                   <span>Prev e1RM: {prevE1rm} lb</span>
+                ) : ex.loadType === 'bw_plus' ? (
+                  <span>Start with BW (0) or light added plate</span>
                 ) : (
-                  <span>
-                    {ex.loadType === 'bw'
-                      ? 'Bodyweight movement'
-                      : 'First time — pick comfortable start weight'}
-                  </span>
+                  <span>First time — pick comfortable start weight</span>
                 )}
               </div>
             </div>
@@ -458,12 +796,12 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
           )}
         </div>
 
-        {/* Express Pin/Sled Warm-Up Strip */}
+        {/* Express Warm-Up Strip */}
         {ex.warmups.length > 0 && (
           <div className="px-4 py-2.5 bg-[#13161c] border-b border-[#242936] space-y-1.5">
             <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
               <Flame className="w-3 h-3 text-amber-400" />
-              Express Pin/Sled Warm-Up (30s rest · excluded from e1RM)
+              {getWarmupStripHeading(ex.loadType)}
             </p>
             <div className="flex flex-wrap gap-2">
               {ex.warmups.map((wu, wuIdx) => (
@@ -501,7 +839,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
               return (
                 <div
                   key={s.id}
-                  className="px-4 py-2.5 flex items-center justify-between bg-[#13161c]/70 text-xs text-gray-500"
+                  className="px-3.5 py-2.5 flex items-center justify-between bg-[#13161c]/70 text-xs text-gray-500"
                 >
                   <span>
                     Set {s.setNumber} ({s.targetReps} @ RPE {formatRpe(s.targetRpe)}) — Skipped
@@ -517,42 +855,45 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
               );
             }
 
-            const weightLabel =
-              ex.loadType === 'bw' && (!s.weight || s.weight === 0)
-                ? 'BW'
-                : s.weight !== null && s.weight > 0
-                ? `${s.weight} lb`
-                : ex.loadType === 'bw_plus'
-                ? 'BW'
-                : 'Set lb';
+            const weightLabel = formatWeightPillLabel(s.weight, ex.loadType);
+            const isSuggestedActive =
+              ex.loadType !== 'bw' &&
+              s.suggestedWeight !== null &&
+              s.suggestedWeight !== undefined &&
+              s.weight === s.suggestedWeight &&
+              !s.completed;
 
             return (
               <div key={s.id} className={s.completed ? 'bg-emerald-500/[0.06]' : ''}>
-                <div className="px-4 py-3 flex items-center justify-between gap-2">
+                <div className="px-3 py-3 flex items-center justify-between gap-1.5">
                   {/* Left: Set # & Target */}
-                  <div className="w-16 shrink-0">
-                    <p className="text-xs font-bold text-white">Set {s.setNumber}</p>
-                    <p className="text-[11px] text-gray-400 tnum">
+                  <div className="w-[54px] shrink-0">
+                    <p className="text-xs font-bold text-white leading-tight">
+                      Set {s.setNumber}
+                    </p>
+                    <p className="text-[11px] text-gray-400 tnum leading-tight mt-0.5">
                       {s.targetReps} @ {formatRpe(s.targetRpe)}
                     </p>
                   </div>
 
-                  {/* Middle: Tappable Weight, Reps, RPE pills */}
-                  <div className="flex items-center gap-1.5 flex-1 justify-center">
+                  {/* Middle: Tappable Weight, Reps, RPE pills (sized cleanly for 375px viewports) */}
+                  <div className="flex items-center gap-1 flex-1 min-w-0 justify-center">
                     <button
                       type="button"
-                      onClick={() => setEditingSetKey(isEditing ? null : setKey)}
-                      className={`min-w-[78px] px-2.5 py-2.5 rounded-xl text-sm font-bold tnum border active:scale-95 transition ${
+                      onClick={() => toggleEditingSet(exIdx, setIdx)}
+                      className={`min-w-[66px] px-2 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 transition ${
                         isEditing
                           ? 'bg-rose-500/20 border-rose-500 text-white'
-                          : s.weight === null && ex.loadType !== 'bw' && ex.loadType !== 'bw_plus'
+                          : s.weight === null &&
+                            ex.loadType !== 'bw' &&
+                            ex.loadType !== 'bw_plus'
                           ? 'bg-[#20242e] border-dashed border-gray-500 text-gray-400'
                           : 'bg-[#20242e] border-[#2f3646] text-white'
                       }`}
                     >
-                      {s.suggestedWeight && s.weight === s.suggestedWeight && !s.completed ? (
-                        <span className="inline-flex items-center gap-1">
-                          <Sparkles className="w-3 h-3 text-rose-400" />
+                      {isSuggestedActive ? (
+                        <span className="inline-flex items-center gap-0.5">
+                          <Sparkles className="w-3 h-3 text-rose-400 shrink-0" />
                           {weightLabel}
                         </span>
                       ) : (
@@ -562,8 +903,8 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setEditingSetKey(isEditing ? null : setKey)}
-                      className={`min-w-[44px] px-2 py-2.5 rounded-xl text-sm font-bold tnum border active:scale-95 ${
+                      onClick={() => toggleEditingSet(exIdx, setIdx)}
+                      className={`min-w-[38px] px-1.5 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 ${
                         isEditing
                           ? 'bg-rose-500/20 border-rose-500 text-white'
                           : 'bg-[#20242e] border-[#2f3646] text-gray-200'
@@ -574,8 +915,8 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => setEditingSetKey(isEditing ? null : setKey)}
-                      className={`min-w-[52px] px-2 py-2.5 rounded-xl text-sm font-bold tnum border active:scale-95 ${
+                      onClick={() => toggleEditingSet(exIdx, setIdx)}
+                      className={`min-w-[46px] px-1.5 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 ${
                         isEditing
                           ? 'bg-rose-500/20 border-rose-500 text-white'
                           : s.rpe !== s.targetRpe
@@ -591,8 +932,12 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                   <button
                     type="button"
                     onClick={() => handleToggleSetComplete(exIdx, setIdx)}
-                    aria-label={`Complete set ${s.setNumber}`}
-                    className={`w-12 h-11 rounded-2xl flex items-center justify-center shrink-0 active:scale-90 transition ${
+                    aria-label={
+                      s.completed
+                        ? `Uncheck set ${s.setNumber}`
+                        : `Complete set ${s.setNumber}`
+                    }
+                    className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 active:scale-90 transition ${
                       s.completed
                         ? 'bg-emerald-500 text-black shadow-md shadow-emerald-950/60'
                         : 'bg-[#242a38] border border-[#363f54] text-gray-300 hover:border-rose-500'
@@ -604,57 +949,59 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
 
                 {/* Inline Zero-Friction Stepper Drawer */}
                 {isEditing && (
-                  <div className="px-4 pb-4 pt-2 bg-[#12151c] border-t border-[#242936] space-y-3">
-                    {/* Weight stepper */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
+                  <div className="px-4 pb-4 pt-2.5 bg-[#12151c] border-t border-[#242936] space-y-3">
+                    {/* 2-Row Weight Stepper */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-semibold text-gray-400">
-                          Weight ({LOAD_TYPE_LABELS[ex.loadType].short})
+                          {ex.loadType === 'assisted'
+                            ? 'Assist Pin'
+                            : `Weight (${LOAD_TYPE_LABELS[ex.loadType].short})`}
                         </span>
-                        <span className="text-[10px] text-gray-500">
+                        <span className="text-[10px] text-gray-500 text-right">
                           {LOAD_TYPE_LABELS[ex.loadType].hint}
                         </span>
                       </div>
-                      <div className="grid grid-cols-7 gap-1 items-center">
-                        {[-10, -5, -2.5].map((d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            onClick={() =>
-                              handleEditSetField(exIdx, setIdx, {
-                                weight: Math.max(0, (s.weight ?? 0) + d),
-                              })
-                            }
-                            className="py-2.5 rounded-xl bg-[#20242e] text-xs font-bold text-gray-200 tnum active:scale-95"
-                          >
-                            {d}
-                          </button>
-                        ))}
+
+                      <div className="relative">
                         <input
-                          type="number"
+                          type="text"
                           inputMode="decimal"
-                          value={s.weight ?? ''}
-                          placeholder="0"
-                          onChange={(e) => {
-                            const raw = e.target.value;
-                            handleEditSetField(exIdx, setIdx, {
-                              weight: raw === '' ? null : Math.max(0, Number(raw)),
-                            });
-                          }}
-                          className="py-2.5 px-1 rounded-xl bg-[#0f1115] border border-rose-500/60 text-center text-sm font-bold text-white tnum focus:outline-none"
+                          value={weightDraft}
+                          placeholder={
+                            ex.loadType === 'bw' || ex.loadType === 'bw_plus'
+                              ? '0 (BW)'
+                              : '0'
+                          }
+                          aria-label={`Weight for set ${s.setNumber}`}
+                          onChange={(e) =>
+                            handleWeightDraftChange(exIdx, setIdx, e.target.value)
+                          }
+                          onBlur={() => handleWeightDraftBlur(exIdx, setIdx)}
+                          className="w-full py-2.5 pl-4 pr-14 rounded-xl bg-[#0f1115] border border-rose-500/60 text-center text-base font-bold text-white tnum focus:outline-none focus:border-rose-400"
                         />
-                        {[2.5, 5, 10].map((d) => (
+                        <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-gray-400">
+                          {ex.loadType === 'db_per_hand'
+                            ? 'lb/ea'
+                            : ex.loadType === 'assisted'
+                            ? 'lb pin'
+                            : 'lb'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-6 gap-1.5">
+                        {[-10, -5, -2.5, 2.5, 5, 10].map((d) => (
                           <button
                             key={d}
                             type="button"
-                            onClick={() =>
-                              handleEditSetField(exIdx, setIdx, {
-                                weight: Math.max(0, (s.weight ?? 0) + d),
-                              })
-                            }
-                            className="py-2.5 rounded-xl bg-[#20242e] text-xs font-bold text-gray-200 tnum active:scale-95"
+                            onClick={() => applyWeightDelta(exIdx, setIdx, d)}
+                            className={`py-2.5 rounded-xl text-xs font-bold tnum active:scale-95 border ${
+                              d < 0
+                                ? 'bg-[#20242e] border-[#2d3445] text-gray-200'
+                                : 'bg-[#20242e] border-rose-500/30 text-rose-200'
+                            }`}
                           >
-                            +{d}
+                            {d > 0 ? `+${d}` : d}
                           </button>
                         ))}
                       </div>
@@ -741,7 +1088,13 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleToggleSetComplete(exIdx, setIdx)}
+                        onClick={() => {
+                          if (s.completed) {
+                            setEditingSetKey(null);
+                          } else {
+                            handleToggleSetComplete(exIdx, setIdx);
+                          }
+                        }}
                         className="px-4 py-2 rounded-xl bg-emerald-500 text-black text-xs font-bold flex items-center gap-1.5 active:scale-95"
                       >
                         <Check className="w-3.5 h-3.5 stroke-[3]" />
@@ -755,10 +1108,14 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
           })}
         </div>
 
-        {/* Overshoot tip */}
-        {overshootMap[ex.slotId] && (
+        {/* Derived Overshoot Tip (V38) */}
+        {overshotTopRpe && (
           <div className="mx-4 my-2.5 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-snug">
-            Top RPE reached early — remaining target weights auto-adjusted down, or per BBM guide you can skip the final set and move on.
+            {ex.loadType === 'bw'
+              ? 'Top RPE reached early — per BBM guide you can trim reps or skip the final set and move on.'
+              : ex.loadType === 'assisted'
+              ? 'Top RPE reached early — increase assist pin counterweight or per BBM guide skip the final set and move on.'
+              : 'Top RPE reached early — remaining target weights auto-adjusted down, or per BBM guide you can skip the final set and move on.'}
           </div>
         )}
 
@@ -773,7 +1130,8 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
             Add Set
           </button>
           <span className="text-[11px] text-gray-500 tnum">
-            {ex.sets.filter((s) => s.completed).length}/{ex.sets.filter((s) => !s.skipped).length} done
+            {ex.sets.filter((s) => s.completed).length}/
+            {ex.sets.filter((s) => !s.skipped).length} done
           </span>
         </div>
       </section>
@@ -781,7 +1139,14 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#0f1115] pb-32">
+    <div
+      className={`min-h-screen bg-[#0f1115] ${restEndMs ? 'pb-44' : 'pb-32'}`}
+      style={{
+        paddingBottom: restEndMs
+          ? 'calc(11rem + var(--safe-bottom))'
+          : 'calc(8rem + var(--safe-bottom))',
+      }}
+    >
       {/* Sticky 30:00 Pacing Header */}
       <header className="sticky top-0 z-30 bg-[#0f1115]/95 backdrop-blur-md border-b border-[#232836] safe-top">
         <div className="max-w-lg mx-auto px-4 py-2.5 flex items-center justify-between gap-2">
@@ -887,11 +1252,14 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
         </div>
 
         {/* Dynamic Smart Pace Trim Nudge */}
-        {pacing.suggestTrimSet && (
+        {pacing.suggestTrimSet && trimTarget && (
           <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/40 flex items-center justify-between gap-3">
             <div className="text-xs text-amber-100 leading-snug">
               <p className="font-bold text-amber-300">Tight for 30:00</p>
-              <p>Rest is auto-trimmed to {formatClock(pacing.recommendedRestSec)}. Drop 1 repeat set to finish on time?</p>
+              <p>
+                Rest is auto-trimmed to {formatClock(pacing.recommendedRestSec)}. Drop{' '}
+                {trimTarget.pairedTarget ? '1 superset round' : '1 repeat set'} to finish on time?
+              </p>
             </div>
             <button
               type="button"
@@ -899,7 +1267,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
               className="shrink-0 px-3 py-2 rounded-xl bg-amber-500 text-black text-xs font-bold inline-flex items-center gap-1.5 active:scale-95"
             >
               <Scissors className="w-3.5 h-3.5" />
-              Trim 1 Set
+              {trimTarget.pairedTarget ? 'Trim 1 Pair' : 'Trim 1 Set'}
             </button>
           </div>
         )}
@@ -986,7 +1354,13 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                 style={{
                   width: `${
                     restTotalSec > 0
-                      ? Math.min(100, ((restTotalSec - restRemainingSec) / restTotalSec) * 100)
+                      ? Math.max(
+                          0,
+                          Math.min(
+                            100,
+                            ((restTotalSec - restRemainingSec) / restTotalSec) * 100
+                          )
+                        )
                       : 100
                   }%`,
                 }}
@@ -1030,7 +1404,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setRestEndMs(null)}
+                  onClick={dismissRest}
                   className="p-2 rounded-xl bg-[#272e3d] text-gray-400 active:scale-95"
                   aria-label="Dismiss rest timer"
                 >
@@ -1043,7 +1417,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       )}
 
       {/* Modals / Sheets */}
-      {swapExIdx !== null && (
+      {swapExIdx !== null && draft.exercises[swapExIdx] && (
         <SwapExerciseSheet
           open
           movementClass={draft.exercises[swapExIdx].movementClass}
@@ -1061,20 +1435,25 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       <FormCuesSheet exercise={cuesExercise} onClose={() => setCuesExercise(null)} />
       <RpeGuideSheet open={showRpeGuide} onClose={() => setShowRpeGuide(false)} />
 
-      <FinishSessionSheet
-        open={showFinish}
-        defaultDurationMin={elapsedMinutes}
-        week={draft.week}
-        day={draft.day}
-        setsCompleted={totalCompletedSets}
-        showPhase1Gate={shouldPromptPhase1Gate(draft.week, draft.day)}
-        onSave={(payload) => {
-          setShowFinish(false);
-          setRestEndMs(null);
-          onFinishSession(payload);
-        }}
-        onClose={() => setShowFinish(false)}
-      />
+      {showFinish && (
+        <FinishSessionSheet
+          open
+          defaultDurationMin={elapsedMinutes}
+          week={draft.week}
+          day={draft.day}
+          setsCompleted={totalCompletedSets}
+          showPhase1Gate={shouldPromptPhase1Gate(
+            draft.week,
+            draft.day,
+            cursorWeek ?? draft.week
+          )}
+          onSave={(payload) => {
+            setShowFinish(false);
+            onFinishSession(payload);
+          }}
+          onClose={() => setShowFinish(false)}
+        />
+      )}
     </div>
   );
 };

@@ -21,6 +21,10 @@ export const LOAD_TYPE_LABELS: Record<LoadType, { short: string; hint: string }>
     short: 'BW + Plate',
     hint: 'Enter added plate/DB weight (0 = bodyweight only)',
   },
+  assisted: {
+    short: 'Assist Pin',
+    hint: 'Counterweight assistance (lower pin = stronger!)',
+  },
 };
 
 export const MOVEMENT_CLASS_LABELS: Record<MovementClass, string> = {
@@ -304,7 +308,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     name: 'Assisted Dip Machine',
     movementClass: 'horizontal_press',
     threatRank: 7,
-    loadType: 'stack',
+    loadType: 'assisted',
     setupCues: [
       'Note: Higher pin weight = MORE assistance (easier). Keep assistance consistent to progress.',
       'Lean torso slightly forward, shoulders down away from ears.',
@@ -412,7 +416,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     name: 'Assisted Pull-Up Machine',
     movementClass: 'upper_back',
     threatRank: 4,
-    loadType: 'stack',
+    loadType: 'assisted',
     setupCues: [
       'Note: Higher pin weight = MORE assistance (easier).',
       'Start from a controlled hang, pull chest toward handles by driving elbows down.',

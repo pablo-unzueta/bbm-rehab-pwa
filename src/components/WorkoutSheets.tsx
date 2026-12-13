@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   X,
   ExternalLink,
@@ -16,6 +16,53 @@ import {
   MOVEMENT_CLASS_LABELS,
 } from '../data/exercises';
 import { BBM_RPE_GUIDE, BBM_TWO_RULES } from '../data/program';
+
+let activeScrollLocks = 0;
+let savedBodyOverflow = '';
+
+function useModalSheet(isOpen: boolean, onClose: () => void): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    if (typeof document !== 'undefined') {
+      if (activeScrollLocks === 0) {
+        savedBodyOverflow = document.body.style.overflow;
+        document.body.style.overflow = 'hidden';
+      }
+      activeScrollLocks += 1;
+    }
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (typeof document !== 'undefined') {
+        activeScrollLocks = Math.max(0, activeScrollLocks - 1);
+        if (activeScrollLocks === 0) {
+          document.body.style.overflow = savedBodyOverflow;
+        }
+      }
+    };
+  }, [isOpen]);
+}
+
+const CUSTOM_LOAD_TYPES: LoadType[] = [
+  'stack',
+  'plates_added',
+  'db_per_hand',
+  'bw',
+  'bw_plus',
+  'assisted',
+];
 
 interface SwapSheetProps {
   open: boolean;
@@ -40,6 +87,9 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
   const [showCustom, setShowCustom] = useState(false);
   const [customName, setCustomName] = useState('');
   const [customLoadType, setCustomLoadType] = useState<LoadType>('stack');
+  const titleId = useId();
+
+  useModalSheet(open, onClose);
 
   if (!open) return null;
 
@@ -68,14 +118,24 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs">
-      <div className="w-full max-w-lg max-h-[88vh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom">
-        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
           <div>
             <p className="text-xs uppercase tracking-wider text-rose-400 font-semibold">
               {MOVEMENT_CLASS_LABELS[movementClass]}
             </p>
-            <h3 className="text-lg font-bold text-white">Swap Exercise</h3>
+            <h3 id={titleId} className="text-lg font-bold text-white">
+              Swap Exercise
+            </h3>
           </div>
           <button
             type="button"
@@ -87,132 +147,140 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
           </button>
         </div>
 
-        <div className="px-5 py-3 bg-[#12151b] border-b border-[#2a303d]">
-          <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#20242e]">
-            <button
-              type="button"
-              onClick={() => setScope('session')}
-              className={`py-2 text-xs font-semibold rounded-lg transition ${
-                scope === 'session'
-                  ? 'bg-[#e11d48] text-white shadow'
-                  : 'text-gray-400'
-              }`}
-            >
-              This Session Only
-            </button>
-            <button
-              type="button"
-              onClick={() => setScope('phase')}
-              className={`py-2 text-xs font-semibold rounded-lg transition ${
-                scope === 'phase'
-                  ? 'bg-[#e11d48] text-white shadow'
-                  : 'text-gray-400'
-              }`}
-            >
-              Rest of Phase
-            </button>
-          </div>
-          <p className="text-[11px] text-gray-400 mt-2">
-            Ordered <span className="text-emerald-400 font-medium">least</span> →{' '}
-            <span className="text-amber-400 font-medium">greatest</span> perceived back threat (per BBM guide). Pick the highest-threat option that stays pain-tolerable.
-          </p>
-        </div>
-
-        <div className="overflow-y-auto px-5 py-3 space-y-2 flex-1">
-          {ladder.map((ex, idx) => {
-            const active = ex.id === currentExerciseId;
-            return (
+        <div className="overflow-y-auto flex-1 min-h-0">
+          <div className="px-5 py-3 bg-[#12151b] border-b border-[#2a303d]">
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#20242e]">
               <button
-                key={ex.id}
                 type="button"
-                onClick={() => {
-                  onSelect(ex, scope);
-                  onClose();
-                }}
-                className={`w-full text-left p-3.5 rounded-2xl border flex items-center justify-between gap-3 active:scale-[0.99] transition ${
-                  active
-                    ? 'bg-rose-500/15 border-rose-500/60'
-                    : 'bg-[#20242e] border-[#2a303d] hover:border-gray-600'
+                onClick={() => setScope('session')}
+                className={`py-2 text-xs font-semibold rounded-lg transition ${
+                  scope === 'session'
+                    ? 'bg-[#e11d48] text-white shadow'
+                    : 'text-gray-400'
                 }`}
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/40 text-gray-400 tnum">
-                      #{idx + 1}
-                    </span>
-                    <span className="font-semibold text-sm text-white truncate">
-                      {ex.name}
-                    </span>
+                This Session Only
+              </button>
+              <button
+                type="button"
+                onClick={() => setScope('phase')}
+                className={`py-2 text-xs font-semibold rounded-lg transition ${
+                  scope === 'phase'
+                    ? 'bg-[#e11d48] text-white shadow'
+                    : 'text-gray-400'
+                }`}
+              >
+                Rest of Phase
+              </button>
+            </div>
+            <p className="text-[11px] text-gray-400 mt-2">
+              Ordered <span className="text-emerald-400 font-medium">least</span> →{' '}
+              <span className="text-amber-400 font-medium">greatest</span> perceived back threat (per BBM guide). Pick the highest-threat option that stays pain-tolerable.
+            </p>
+          </div>
+
+          <div className="px-5 py-3 space-y-2">
+            {ladder.map((ex, idx) => {
+              const active = ex.id === currentExerciseId;
+              return (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={() => {
+                    onSelect(ex, scope);
+                    onClose();
+                  }}
+                  className={`w-full text-left p-3.5 rounded-2xl border flex items-center justify-between gap-3 active:scale-[0.99] transition ${
+                    active
+                      ? 'bg-rose-500/15 border-rose-500/60'
+                      : 'bg-[#20242e] border-[#2a303d] hover:border-gray-600'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/40 text-gray-400 tnum">
+                        #{idx + 1}
+                      </span>
+                      <span className="font-semibold text-sm text-white truncate">
+                        {ex.name}
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">
+                      {LOAD_TYPE_LABELS[ex.loadType].short}
+                    </p>
                   </div>
-                  <p className="text-xs text-gray-400 mt-1">
-                    {LOAD_TYPE_LABELS[ex.loadType].short}
+                  {active && (
+                    <span className="shrink-0 w-7 h-7 rounded-full bg-rose-500 text-white flex items-center justify-center">
+                      <Check className="w-4 h-4" />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {!showCustom ? (
+              <button
+                type="button"
+                onClick={() => setShowCustom(true)}
+                className="w-full py-3 rounded-2xl border border-dashed border-[#3a4254] text-sm font-semibold text-gray-300 flex items-center justify-center gap-2 active:scale-[0.99]"
+              >
+                <Plus className="w-4 h-4" />
+                Add Custom Machine / Exercise
+              </button>
+            ) : (
+              <form
+                onSubmit={handleAddCustom}
+                className="p-4 rounded-2xl bg-[#20242e] border border-[#3a4254] space-y-3"
+              >
+                <p className="text-xs font-semibold text-gray-200">Custom Exercise</p>
+                <input
+                  type="text"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder="e.g. Converging Chest Press"
+                  aria-label="Custom exercise name"
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
+                  autoFocus
+                />
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {CUSTOM_LOAD_TYPES.map((lt) => (
+                      <button
+                        key={lt}
+                        type="button"
+                        onClick={() => setCustomLoadType(lt)}
+                        className={`py-2 px-2 rounded-xl text-xs font-medium border ${
+                          customLoadType === lt
+                            ? 'bg-rose-500/20 border-rose-500 text-rose-200'
+                            : 'bg-[#0f1115] border-[#2a303d] text-gray-400'
+                        }`}
+                      >
+                        {LOAD_TYPE_LABELS[lt].short}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-gray-400 px-0.5">
+                    {LOAD_TYPE_LABELS[customLoadType].hint}
                   </p>
                 </div>
-                {active && (
-                  <span className="shrink-0 w-7 h-7 rounded-full bg-rose-500 text-white flex items-center justify-center">
-                    <Check className="w-4 h-4" />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          {!showCustom ? (
-            <button
-              type="button"
-              onClick={() => setShowCustom(true)}
-              className="w-full py-3 rounded-2xl border border-dashed border-[#3a4254] text-sm font-semibold text-gray-300 flex items-center justify-center gap-2 active:scale-[0.99]"
-            >
-              <Plus className="w-4 h-4" />
-              Add Custom Machine / Exercise
-            </button>
-          ) : (
-            <form
-              onSubmit={handleAddCustom}
-              className="p-4 rounded-2xl bg-[#20242e] border border-[#3a4254] space-y-3"
-            >
-              <p className="text-xs font-semibold text-gray-200">Custom Exercise</p>
-              <input
-                type="text"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-                placeholder="e.g. Converging Chest Press"
-                className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-sm text-white focus:outline-none focus:border-rose-500"
-                autoFocus
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                {(['stack', 'plates_added', 'db_per_hand', 'bw'] as LoadType[]).map((lt) => (
+                <div className="flex gap-2">
                   <button
-                    key={lt}
                     type="button"
-                    onClick={() => setCustomLoadType(lt)}
-                    className={`py-2 px-2 rounded-xl text-xs font-medium border ${
-                      customLoadType === lt
-                        ? 'bg-rose-500/20 border-rose-500 text-rose-200'
-                        : 'bg-[#0f1115] border-[#2a303d] text-gray-400'
-                    }`}
+                    onClick={() => setShowCustom(false)}
+                    className="flex-1 py-2.5 rounded-xl bg-[#171a21] text-xs font-semibold text-gray-400"
                   >
-                    {LOAD_TYPE_LABELS[lt].short}
+                    Cancel
                   </button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCustom(false)}
-                  className="flex-1 py-2.5 rounded-xl bg-[#171a21] text-xs font-semibold text-gray-400"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 py-2.5 rounded-xl bg-[#e11d48] text-xs font-semibold text-white"
-                >
-                  Save &amp; Use
-                </button>
-              </div>
-            </form>
-          )}
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 rounded-xl bg-[#e11d48] text-xs font-semibold text-white"
+                  >
+                    Save &amp; Use
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -225,6 +293,9 @@ interface CuesSheetProps {
 }
 
 export const FormCuesSheet: React.FC<CuesSheetProps> = ({ exercise, onClose }) => {
+  const titleId = useId();
+  useModalSheet(Boolean(exercise), onClose);
+
   if (!exercise) return null;
 
   const ytUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
@@ -232,53 +303,74 @@ export const FormCuesSheet: React.FC<CuesSheetProps> = ({ exercise, onClose }) =
   )}`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] p-5 safe-bottom space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <span className="inline-block text-[11px] font-semibold px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-300 mb-1">
-              {LOAD_TYPE_LABELS[exercise.loadType].short}
-            </span>
-            <h3 className="text-lg font-bold text-white">{exercise.name}</h3>
-            <p className="text-xs text-gray-400 mt-0.5">
-              {LOAD_TYPE_LABELS[exercise.loadType].hint}
-            </p>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom">
+        <div className="p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <span
+                className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded-md mb-1 ${
+                  exercise.loadType === 'assisted'
+                    ? 'bg-sky-500/15 text-sky-300'
+                    : 'bg-rose-500/15 text-rose-300'
+                }`}
+              >
+                {LOAD_TYPE_LABELS[exercise.loadType].short}
+              </span>
+              <h3 id={titleId} className="text-lg font-bold text-white">
+                {exercise.name}
+              </h3>
+              <p className="text-xs text-gray-400 mt-0.5">
+                {LOAD_TYPE_LABELS[exercise.loadType].hint}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 rounded-full bg-[#20242e] text-gray-300 active:scale-95"
+              aria-label="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-full bg-[#20242e] text-gray-300"
-            aria-label="Close"
+
+          <div className="rounded-2xl bg-[#20242e] border border-[#2a303d] p-4 space-y-2.5">
+            <p className="text-xs font-bold uppercase tracking-wider text-gray-400">
+              Setup &amp; Low-Back Safe Cues (Offline)
+            </p>
+            <ul className="space-y-2">
+              {exercise.setupCues.map((cue, idx) => (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2.5 text-sm text-gray-200 leading-snug"
+                >
+                  <span className="w-5 h-5 rounded-full bg-rose-500/20 text-rose-300 text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                    {idx + 1}
+                  </span>
+                  <span>{cue}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <a
+            href={ytUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full py-3 rounded-2xl bg-[#20242e] border border-[#323a4b] text-sm font-semibold text-gray-200 flex items-center justify-center gap-2 active:scale-[0.99]"
           >
-            <X className="w-5 h-5" />
-          </button>
+            <ExternalLink className="w-4 h-4 text-rose-400" />
+            Search Form Demo on YouTube
+          </a>
         </div>
-
-        <div className="rounded-2xl bg-[#20242e] border border-[#2a303d] p-4 space-y-2.5">
-          <p className="text-xs font-bold uppercase tracking-wider text-gray-400">
-            Setup &amp; Low-Back Safe Cues (Offline)
-          </p>
-          <ul className="space-y-2">
-            {exercise.setupCues.map((cue, idx) => (
-              <li key={idx} className="flex items-start gap-2.5 text-sm text-gray-200 leading-snug">
-                <span className="w-5 h-5 rounded-full bg-rose-500/20 text-rose-300 text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
-                  {idx + 1}
-                </span>
-                <span>{cue}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        <a
-          href={ytUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="w-full py-3 rounded-2xl bg-[#20242e] border border-[#323a4b] text-sm font-semibold text-gray-200 flex items-center justify-center gap-2 active:scale-[0.99]"
-        >
-          <ExternalLink className="w-4 h-4 text-rose-400" />
-          Search Form Demo on YouTube
-        </a>
       </div>
     </div>
   );
@@ -290,28 +382,41 @@ interface RpeGuideSheetProps {
 }
 
 export const RpeGuideSheet: React.FC<RpeGuideSheetProps> = ({ open, onClose }) => {
+  const titleId = useId();
+  useModalSheet(open, onClose);
+
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs">
-      <div className="w-full max-w-lg max-h-[85vh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom">
-        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
           <div>
             <p className="text-xs uppercase tracking-wider text-rose-400 font-semibold">
               Barbell Medicine Scale
             </p>
-            <h3 className="text-lg font-bold text-white">RPE Quick Guide</h3>
+            <h3 id={titleId} className="text-lg font-bold text-white">
+              RPE Quick Guide
+            </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-full bg-[#20242e] text-gray-300"
+            className="p-2 rounded-full bg-[#20242e] text-gray-300 active:scale-95"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="overflow-y-auto px-5 py-3 space-y-2">
+        <div className="overflow-y-auto flex-1 min-h-0 px-5 py-3 space-y-2">
           <p className="text-xs text-gray-400 pb-1">
             Consistency matters more than perfection. Rate how many clean reps you had left in the tank at the end of the set:
           </p>
@@ -363,45 +468,79 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
   onSave,
   onClose,
 }) => {
-  const [durationMin, setDurationMin] = useState(Math.max(1, defaultDurationMin));
+  const [durationMin, setDurationMin] = useState(() => Math.max(1, defaultDurationMin));
   const [sessionRpe, setSessionRpe] = useState(7);
-  const [postPain, setPostPain] = useState(2);
+  const [postPain, setPostPain] = useState(0);
   const [functionOk, setFunctionOk] = useState(true);
   const [notes, setNotes] = useState('');
-  const [phase1Decision, setPhase1Decision] = useState<'repeat' | 'advance_phase2'>('advance_phase2');
+  const [phase1Decision, setPhase1Decision] = useState<'repeat' | 'advance_phase2'>(
+    'advance_phase2'
+  );
+  const [confirmEmptySave, setConfirmEmptySave] = useState(false);
+  const titleId = useId();
 
-  React.useEffect(() => {
-    if (open) {
-      setDurationMin(Math.max(1, defaultDurationMin));
-    }
-  }, [open, defaultDurationMin]);
+  useModalSheet(open, onClose);
 
   if (!open) return null;
 
   const sessionAu = durationMin * sessionRpe;
 
+  const submitSave = () => {
+    onSave({
+      durationMin,
+      sessionRpe,
+      postPain,
+      functionOk,
+      notes: notes.trim(),
+      phase1Decision: showPhase1Gate ? phase1Decision : undefined,
+    });
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-xs">
-      <div className="w-full max-w-lg max-h-[92vh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom">
-        <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/80 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
           <div>
-            <p className="text-xs font-semibold text-emerald-400">
+            <p
+              className={`text-xs font-semibold ${
+                setsCompleted === 0 ? 'text-amber-400' : 'text-emerald-400'
+              }`}
+            >
               Week {week} · Day {day} · {setsCompleted}{' '}
               {setsCompleted === 1 ? 'set' : 'sets'} logged
             </p>
-            <h3 className="text-lg font-bold text-white">Finish &amp; Check-In</h3>
+            <h3 id={titleId} className="text-lg font-bold text-white">
+              Finish &amp; Check-In
+            </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-2 rounded-full bg-[#20242e] text-gray-300"
+            className="p-2 rounded-full bg-[#20242e] text-gray-300 active:scale-95"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="overflow-y-auto px-5 py-4 space-y-5">
+        <div className="overflow-y-auto flex-1 min-h-0 px-5 py-4 space-y-5">
+          {setsCompleted === 0 && (
+            <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/35 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-xs text-amber-200 leading-snug">
+                No sets are logged yet. Go back to check off your sets, or confirm below if you intentionally want to save a 0-set session.
+              </p>
+            </div>
+          )}
+
           {/* Duration & Session AU */}
           <div className="flex items-center justify-between p-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d]">
             <div>
@@ -456,7 +595,7 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
             </div>
           </div>
 
-          {/* Back Pain (0-10) */}
+          {/* Back Pain (0-10) — 6-column grid for comfortable thumb targets */}
           <div>
             <div className="flex items-center justify-between mb-2">
               <p className="text-xs font-bold uppercase tracking-wider text-gray-300">
@@ -474,13 +613,13 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
                 {postPain} / 10
               </span>
             </div>
-            <div className="grid grid-cols-11 gap-1">
+            <div className="grid grid-cols-6 gap-1.5">
               {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
                 <button
                   key={v}
                   type="button"
                   onClick={() => setPostPain(v)}
-                  className={`py-2 rounded-lg text-xs font-bold tnum transition ${
+                  className={`py-2.5 rounded-xl text-sm font-bold tnum transition ${
                     postPain === v
                       ? v <= 3
                         ? 'bg-emerald-500 text-black'
@@ -582,28 +721,50 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Machine seat pin #, how back felt, etc."
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
+              aria-label="Workout note"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
             />
           </div>
         </div>
 
-        <div className="px-5 pt-3 pb-4 border-t border-[#2a303d]">
-          <button
-            type="button"
-            onClick={() =>
-              onSave({
-                durationMin,
-                sessionRpe,
-                postPain,
-                functionOk,
-                notes: notes.trim(),
-                phase1Decision: showPhase1Gate ? phase1Decision : undefined,
-              })
-            }
-            className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-bold text-base shadow-lg shadow-rose-950/50 active:scale-[0.99] transition"
-          >
-            Save Workout
-          </button>
+        <div className="shrink-0 px-5 pt-3 pb-4 border-t border-[#2a303d]">
+          {setsCompleted === 0 && confirmEmptySave ? (
+            <div className="space-y-2.5">
+              <p className="text-xs font-semibold text-amber-200 text-center">
+                Save workout with 0 logged sets? This will record a session and advance your cursor.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmEmptySave(false)}
+                  className="py-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d] text-gray-200 font-bold text-sm active:scale-[0.99]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={submitSave}
+                  className="py-3.5 rounded-2xl bg-amber-500 text-black font-bold text-sm active:scale-[0.99]"
+                >
+                  Save Empty Workout
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                if (setsCompleted === 0) {
+                  setConfirmEmptySave(true);
+                  return;
+                }
+                submitSave();
+              }}
+              className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-bold text-base shadow-lg shadow-rose-950/50 active:scale-[0.99] transition"
+            >
+              Save Workout
+            </button>
+          )}
         </div>
       </div>
     </div>

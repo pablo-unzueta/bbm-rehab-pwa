@@ -1,6 +1,12 @@
 export type PhaseNumber = 1 | 2 | 3;
 
-export type LoadType = 'plates_added' | 'db_per_hand' | 'stack' | 'bw' | 'bw_plus';
+export type LoadType =
+  | 'plates_added'
+  | 'db_per_hand'
+  | 'stack'
+  | 'bw'
+  | 'bw_plus'
+  | 'assisted';
 
 export type MovementClass =
   | 'squat'
@@ -115,6 +121,22 @@ export interface ActiveWorkoutDraft {
   startedAt: number | null;
   exercises: WorkoutExerciseLog[];
   bonusExpanded: boolean;
+  restEndMs?: number | null;
+  restTotalSec?: number;
+  restLabel?: string;
+  budgetAlerted?: boolean;
+}
+
+export interface ActiveGppTimerState {
+  prescriptionId: string;
+  week: number;
+  running: boolean;
+  elapsedBeforePauseSec: number;
+  resumedAtMs: number | null;
+  reps: number;
+  rpe: number;
+  notes: string;
+  skippedWarmupSec: number;
 }
 
 export interface CompletedSession {
@@ -178,8 +200,10 @@ export interface AppSettings {
 
 export interface AppState {
   version: number;
+  updatedAt: number;
   cursor: ProgramCursor;
   activeDraft: ActiveWorkoutDraft | null;
+  activeGppTimer: ActiveGppTimerState | null;
   sessions: CompletedSession[];
   gppLogs: GppLogEntry[];
   syncQueue: SyncQueueItem[];

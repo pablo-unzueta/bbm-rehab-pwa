@@ -30,12 +30,15 @@ An offline-first iPhone Progressive Web App built around the **Barbell Medicine 
 
 1. Open Google Sheets and create a new spreadsheet (or open your existing workbook).
 2. Click **Extensions → Apps Script**.
-3. Replace the editor contents with [google-sheets/Code.gs](./google-sheets/Code.gs) and press **Save**.
-4. Click **Deploy → New deployment → Web app**:
+3. Replace the editor contents with [google-sheets/Code.gs](./google-sheets/Code.gs).
+4. **Recommended (Security):** Set `SECRET_TOKEN` near the top of `Code.gs` to a strong random string (24+ characters) — or store it under **Project Settings → Script Properties** as `SECRET_TOKEN` — and press **Save**. Without a token, anyone who has your Web App URL can write to the sheet.
+5. Click **Deploy → New deployment → Web app**:
    - **Execute as:** Me
    - **Who has access:** Anyone
-5. Authorize and copy the resulting Web App URL (`https://script.google.com/macros/s/.../exec`).
-6. In the PWA, open **Program → Sheets Sync & Backup**, paste the URL, and tap **Test Connection**.
+6. Authorize and copy the resulting Web App URL (`https://script.google.com/macros/s/.../exec`).
+7. In the PWA, open **Program → Sheets Sync & Backup**, paste the Web App URL and the exact same **Secret Token**, and tap **Test Connection**.
+
+> **Updating `Code.gs` later:** After editing and saving the script in Apps Script, click **Deploy → Manage deployments → Edit (pencil icon) → Version: New version → Deploy**. Your Web App URL stays the same.
 
 ---
 

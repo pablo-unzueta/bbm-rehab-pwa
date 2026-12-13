@@ -8,7 +8,7 @@ import {
   Trash2,
   TrendingUp,
 } from 'lucide-react';
-import type { AppState, CompletedSession } from '../types';
+import type { AppState, CompletedSession, LoadType } from '../types';
 import { computeWeeklyLoadMetrics } from '../utils/pacing';
 import { formatRpe } from '../utils/rpeMath';
 
@@ -22,6 +22,27 @@ interface DataPoint {
   label: string;
   value: number;
   highlight?: 'ok' | 'warn';
+}
+
+function safeLocaleNum(val: number | null | undefined): string {
+  const safe = typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  return (safe ?? 0).toLocaleString();
+}
+
+function formatSetWeightLabel(weight: number | null, loadType: LoadType): string {
+  const finiteWeight =
+    typeof weight === 'number' && Number.isFinite(weight) ? weight : null;
+
+  if (loadType === 'bw') {
+    return 'BW';
+  }
+  if (loadType === 'bw_plus') {
+    return finiteWeight && finiteWeight > 0 ? `BW +${finiteWeight} lb` : 'BW';
+  }
+  if (loadType === 'assisted') {
+    return finiteWeight !== null ? `Assist ${finiteWeight} lb` : 'Assist';
+  }
+  return `${finiteWeight ?? 0} lb`;
 }
 
 const MiniLineChart: React.FC<{
@@ -42,8 +63,8 @@ const MiniLineChart: React.FC<{
   const width = 320;
   const height = 136;
   const padL = 34;
-  const padR = 14;
-  const padT = 16;
+  const padR = 24;
+  const padT = 14;
   const padB = 24;
   const innerW = width - padL - padR;
   const innerH = height - padT - padB;
@@ -67,10 +88,22 @@ const MiniLineChart: React.FC<{
 
   const polyline = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
   const yMid = Math.round((yMin + yMax) / 2);
+  const dotRadius = coords.length > 14 ? 2.6 : 4.2;
+  const midIdx = Math.floor((coords.length - 1) / 2);
+  const latestPt = points[points.length - 1];
 
   return (
-    <div className="bg-[#11141a] rounded-2xl border border-[#222836] p-2">
-      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-36 overflow-visible">
+    <div className="bg-[#11141a] rounded-2xl border border-[#222836] p-2.5 space-y-1">
+      {/* Latest value tag positioned cleanly above the SVG to prevent dot/polyline collisions */}
+      <div className="flex items-center justify-between px-1 text-[11px] tnum">
+        <span className="text-gray-500">Latest ({latestPt.label})</span>
+        <span className="font-bold text-white">
+          {latestPt.value}
+          {unit}
+        </span>
+      </div>
+
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-36">
         {/* Horizontal gridlines */}
         {[yMin, yMid, yMax].map((tick, idx) => {
           const y = padT + innerH - ((tick - yMin) / yRange) * innerH;
@@ -109,47 +142,49 @@ const MiniLineChart: React.FC<{
         )}
 
         {/* Dots & labels */}
-        {coords.map(({ x, y, pt }, idx) => (
-          <g key={idx}>
-            <circle
-              cx={x}
-              cy={y}
-              r={4.2}
-              fill={
-                pt.highlight === 'warn'
-                  ? '#f59e0b'
-                  : pt.highlight === 'ok'
-                  ? '#10b981'
-                  : stroke
-              }
-              stroke="#0f1115"
-              strokeWidth="1.5"
-            />
-            {(idx === 0 || idx === coords.length - 1 || coords.length <= 6) && (
-              <text
-                x={x}
-                y={height - 6}
-                textAnchor="middle"
-                className="fill-gray-400 text-[9px]"
-              >
-                {pt.label}
-              </text>
-            )}
-          </g>
-        ))}
+        {coords.map(({ x, y, pt }, idx) => {
+          const isFirst = idx === 0;
+          const isLast = idx === coords.length - 1;
+          const showLabel =
+            isFirst || isLast || coords.length <= 6 || (coords.length >= 7 && idx === midIdx);
+          const anchor =
+            coords.length === 1
+              ? 'middle'
+              : isLast
+              ? 'end'
+              : isFirst
+              ? 'start'
+              : 'middle';
 
-        {/* Latest value tag */}
-        {coords.length > 0 && (
-          <text
-            x={coords[coords.length - 1].x}
-            y={Math.max(10, coords[coords.length - 1].y - 9)}
-            textAnchor={coords.length === 1 ? 'middle' : 'end'}
-            className="fill-white text-[10px] font-bold tnum"
-          >
-            {coords[coords.length - 1].pt.value}
-            {unit}
-          </text>
-        )}
+          return (
+            <g key={idx}>
+              <circle
+                cx={x}
+                cy={y}
+                r={dotRadius}
+                fill={
+                  pt.highlight === 'warn'
+                    ? '#f59e0b'
+                    : pt.highlight === 'ok'
+                    ? '#10b981'
+                    : stroke
+                }
+                stroke="#0f1115"
+                strokeWidth="1.5"
+              />
+              {showLabel && (
+                <text
+                  x={x}
+                  y={height - 6}
+                  textAnchor={anchor}
+                  className="fill-gray-400 text-[9px]"
+                >
+                  {pt.label}
+                </text>
+              )}
+            </g>
+          );
+        })}
       </svg>
     </div>
   );
@@ -167,8 +202,8 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
   const newestFirst = useMemo(() => [...chronological].reverse(), [chronological]);
 
   const weeklyMetrics = useMemo(
-    () => computeWeeklyLoadMetrics(chronological),
-    [chronological]
+    () => computeWeeklyLoadMetrics(chronological, state.gppLogs),
+    [chronological, state.gppLogs]
   );
 
   // Collect all exercises that have at least 1 logged e1RM
@@ -196,7 +231,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
     loggedExercises[0]?.id ??
     '';
 
-  const e1rmPoints: DataPoint[] = useMemo(() => {
+  const allE1rmPoints: DataPoint[] = useMemo(() => {
     if (!activeExId) return [];
     const pts: DataPoint[] = [];
     for (const s of chronological) {
@@ -216,6 +251,8 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
     return pts;
   }, [chronological, activeExId]);
 
+  const e1rmPoints = useMemo(() => allE1rmPoints.slice(-18), [allE1rmPoints]);
+
   const painPoints: DataPoint[] = useMemo(
     () =>
       chronological.slice(-12).map((s) => ({
@@ -227,18 +264,48 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
   );
 
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
+  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
 
   const latestWeekMetric =
     weeklyMetrics.length > 0 ? weeklyMetrics[weeklyMetrics.length - 1] : null;
   const recent4 = newestFirst.slice(0, 4);
-  const avgPainRecent =
+  const avgPainNum =
     recent4.length > 0
-      ? (recent4.reduce((sum, s) => sum + s.postPain, 0) / recent4.length).toFixed(1)
-      : '—';
+      ? recent4.reduce((sum, s) => sum + s.postPain, 0) / recent4.length
+      : null;
+  const avgPainRecent = avgPainNum !== null ? avgPainNum.toFixed(1) : '—';
+  const avgPainColorClass =
+    avgPainNum === null
+      ? 'text-gray-400'
+      : avgPainNum <= 3
+      ? 'text-emerald-400'
+      : avgPainNum <= 6
+      ? 'text-amber-400'
+      : 'text-rose-400';
+
+  const latestAcwr = latestWeekMetric?.acwr ?? null;
+  const acwrColorClass =
+    latestAcwr === null
+      ? 'text-gray-400'
+      : latestAcwr < 0.8
+      ? 'text-sky-400'
+      : latestAcwr <= 1.3
+      ? 'text-emerald-400'
+      : latestAcwr > 1.5
+      ? 'text-rose-400'
+      : 'text-amber-400';
+  const acwrLabel =
+    latestAcwr === null
+      ? 'Needs 3+ weeks'
+      : latestAcwr < 0.8
+      ? 'Low / Deload (<0.8)'
+      : latestAcwr <= 1.3
+      ? 'Sweet spot (0.8–1.3)'
+      : 'High load spike (>1.3)';
 
   const e1rmDelta =
-    e1rmPoints.length >= 2
-      ? e1rmPoints[e1rmPoints.length - 1].value - e1rmPoints[0].value
+    allE1rmPoints.length >= 2
+      ? allE1rmPoints[allE1rmPoints.length - 1].value - allE1rmPoints[0].value
       : null;
 
   return (
@@ -264,7 +331,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
 
         <div className="p-3.5 rounded-2xl bg-[#171a21] border border-[#2a303d]">
           <p className="text-[11px] font-semibold text-gray-400">Avg Back Pain (Last 4)</p>
-          <p className="text-2xl font-extrabold text-emerald-400 tnum mt-0.5">
+          <p className={`text-2xl font-extrabold tnum mt-0.5 ${avgPainColorClass}`}>
             {avgPainRecent}
             {avgPainRecent !== '—' && <span className="text-sm text-gray-400"> /10</span>}
           </p>
@@ -276,29 +343,15 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
           <p className="text-2xl font-extrabold text-white tnum mt-0.5">
             {latestWeekMetric ? latestWeekMetric.weeklyAu : '—'}
           </p>
-          <p className="text-[11px] text-gray-500">Minutes × sRPE</p>
+          <p className="text-[11px] text-gray-500">Lifting + GPP (Min × RPE)</p>
         </div>
 
         <div className="p-3.5 rounded-2xl bg-[#171a21] border border-[#2a303d]">
           <p className="text-[11px] font-semibold text-gray-400">ACWR Ratio</p>
-          <p
-            className={`text-2xl font-extrabold tnum mt-0.5 ${
-              latestWeekMetric?.acwr === null || latestWeekMetric?.acwr === undefined
-                ? 'text-gray-400'
-                : latestWeekMetric.acwr > 1.35
-                ? 'text-amber-400'
-                : 'text-emerald-400'
-            }`}
-          >
-            {latestWeekMetric?.acwr ?? '—'}
+          <p className={`text-2xl font-extrabold tnum mt-0.5 ${acwrColorClass}`}>
+            {latestAcwr != null ? latestAcwr : '—'}
           </p>
-          <p className="text-[11px] text-gray-500">
-            {latestWeekMetric?.acwr
-              ? latestWeekMetric.acwr > 1.35
-                ? 'High load spike'
-                : 'Sweet spot (0.8–1.3)'
-              : 'Needs 3+ weeks'}
-          </p>
+          <p className="text-[11px] text-gray-500">{acwrLabel}</p>
         </div>
       </div>
 
@@ -324,9 +377,10 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
 
         {loggedExercises.length > 0 && (
           <select
+            aria-label="Select exercise for Estimated 1RM trend"
             value={activeExId}
             onChange={(e) => setSelectedExId(e.target.value)}
-            className="w-full px-3 py-2.5 rounded-xl bg-[#20242e] border border-[#2f3646] text-xs font-semibold text-white focus:outline-none focus:border-rose-500"
+            className="w-full px-3 py-2.5 rounded-xl bg-[#20242e] border border-[#2f3646] text-base font-semibold text-white focus:outline-none focus:border-rose-500"
           >
             {loggedExercises.map((ex) => (
               <option key={ex.id} value={ex.id}>
@@ -363,20 +417,39 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
         <section className="p-4 rounded-3xl bg-[#171a21] border border-[#2a303d] space-y-2.5">
           <h2 className="text-sm font-bold text-white">Weekly Volume &amp; Workload</h2>
           <div className="divide-y divide-[#242a38] text-xs">
-            {[...weeklyMetrics].reverse().map((w) => (
-              <div
-                key={w.week}
-                className="py-2 flex items-center justify-between gap-2 tnum"
-              >
-                <span className="font-bold text-white">Week {w.week}</span>
-                <span className="text-gray-400">{w.sessionsCount} sess</span>
-                <span className="text-gray-300">{w.totalTonnage.toLocaleString()} lb</span>
-                <span className="text-rose-300 font-semibold">AU {w.weeklyAu}</span>
-                <span className="text-gray-400 w-12 text-right">
-                  {w.acwr ? `${w.acwr}×` : '—'}
-                </span>
-              </div>
-            ))}
+            {[...weeklyMetrics].reverse().map((w) => {
+              const rowAcwrColor =
+                w.acwr == null
+                  ? 'text-gray-400'
+                  : w.acwr < 0.8
+                  ? 'text-sky-400'
+                  : w.acwr <= 1.3
+                  ? 'text-emerald-400'
+                  : w.acwr > 1.5
+                  ? 'text-rose-400'
+                  : 'text-amber-400';
+
+              return (
+                <div
+                  key={w.weekKey}
+                  className="py-2.5 flex items-center justify-between gap-2 tnum"
+                >
+                  <div className="min-w-0">
+                    <p className="font-bold text-white truncate">Wk of {w.weekLabel}</p>
+                    <p className="text-[11px] text-gray-400">
+                      {w.sessionsCount} sess · {w.gppCount} GPP
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className="text-gray-300">{safeLocaleNum(w.totalTonnage)} lb</span>
+                    <span className="text-rose-300 font-semibold">AU {w.weeklyAu}</span>
+                    <span className={`w-11 text-right font-semibold ${rowAcwrColor}`}>
+                      {w.acwr != null ? `${w.acwr}×` : '—'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
@@ -393,6 +466,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
         ) : (
           newestFirst.map((s: CompletedSession) => {
             const expanded = expandedSessionId === s.sessionId;
+            const isConfirmingDelete = confirmDeleteSessionId === s.sessionId;
             return (
               <div
                 key={s.sessionId}
@@ -400,7 +474,10 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => setExpandedSessionId(expanded ? null : s.sessionId)}
+                  onClick={() => {
+                    setConfirmDeleteSessionId(null);
+                    setExpandedSessionId(expanded ? null : s.sessionId);
+                  }}
                   className="w-full p-4 flex items-center justify-between gap-2 text-left"
                 >
                   <div className="min-w-0">
@@ -418,7 +495,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                     <p className="text-sm font-bold text-white truncate mt-0.5">{s.title}</p>
                     <p className="text-xs text-gray-400 tnum mt-0.5">
                       {s.durationMin}m · sRPE {s.sessionRpe} · Pain {s.postPain}/10 ·{' '}
-                      {s.totalTonnage.toLocaleString()} lb
+                      {safeLocaleNum(s.totalTonnage)} lb
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -439,12 +516,21 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                   <div className="px-4 pb-4 pt-2 border-t border-[#242a38] space-y-3 bg-[#13161d]">
                     {s.exercises
                       .filter((ex) => ex.sets.some((st) => st.completed))
-                      .map((ex) => (
-                        <div key={ex.slotId} className="space-y-1">
-                          <div className="flex items-center justify-between">
-                            <p className="text-xs font-bold text-white">{ex.exerciseName}</p>
+                      .map((ex, idx) => (
+                        <div key={`${ex.slotId}-${idx}`} className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="text-xs font-bold text-white truncate">
+                                {ex.exerciseName}
+                              </p>
+                              {ex.loadType === 'assisted' && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-sky-500/15 text-sky-300 shrink-0">
+                                  Assist
+                                </span>
+                              )}
+                            </div>
                             {ex.painFlag && (
-                              <span className="text-[10px] font-bold text-amber-300">
+                              <span className="text-[10px] font-bold text-amber-300 shrink-0">
                                 Irritation flagged
                               </span>
                             )}
@@ -457,7 +543,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                                   key={st.id}
                                   className="px-2 py-1 rounded-lg bg-[#20242e] text-[11px] text-gray-200 tnum"
                                 >
-                                  {st.weight ? `${st.weight} lb` : 'BW'} × {st.reps} @
+                                  {formatSetWeightLabel(st.weight, ex.loadType)} × {st.reps} @
                                   {formatRpe(st.rpe)}
                                 </span>
                               ))}
@@ -470,7 +556,7 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                     )}
 
                     {/* Allow answering/updating 24h status directly */}
-                    <div className="flex items-center justify-between pt-2 border-t border-[#242a38]">
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#242a38]">
                       <div className="flex items-center gap-1.5">
                         <span className="text-[11px] text-gray-400">24h check:</span>
                         <button
@@ -497,14 +583,37 @@ export const ProgressView: React.FC<ProgressViewProps> = ({
                         </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => onDeleteSession(s.sessionId)}
-                        className="p-1.5 rounded-lg text-gray-500 hover:text-rose-400 inline-flex items-center gap-1 text-xs"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Delete
-                      </button>
+                      {isConfirmingDelete ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSessionId(null)}
+                            className="px-2 py-1 rounded-lg bg-[#20242e] text-xs font-semibold text-gray-300 active:scale-95"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDeleteSession(s.sessionId);
+                              setConfirmDeleteSessionId(null);
+                              setExpandedSessionId(null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-600 text-xs font-bold text-white active:scale-95"
+                          >
+                            Confirm?
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSessionId(s.sessionId)}
+                          className="p-1.5 rounded-lg text-gray-500 hover:text-rose-400 inline-flex items-center gap-1 text-xs shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
   BookOpen,
@@ -8,11 +8,15 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   HelpCircle,
   Play,
   RefreshCw,
+  Save,
   ShieldCheck,
   Upload,
+  UploadCloud,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -37,11 +41,13 @@ interface ProgramSettingsViewProps {
   isOnline: boolean;
   syncing: boolean;
   lastSyncMessage: string | null;
+  unsyncedCount?: number;
   onStartSpecificDay: (week: number, day: number) => void;
   onSetCursor: (week: number, day: number) => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onManualSync: () => Promise<void>;
-  onTestWebhook: () => Promise<string>;
+  onTestWebhook: (overrideUrl?: string, overrideToken?: string) => Promise<string>;
+  onBackfillUnsynced?: () => void;
   onImportState: (next: AppState) => void;
   onResetAllData: () => void;
 }
@@ -51,16 +57,29 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
   isOnline,
   syncing,
   lastSyncMessage,
+  unsyncedCount = 0,
   onStartSpecificDay,
   onSetCursor,
   onUpdateSettings,
   onManualSync,
   onTestWebhook,
+  onBackfillUnsynced,
   onImportState,
   onResetAllData,
 }) => {
   const [subTab, setSubTab] = useState<'program' | 'settings'>('program');
   const [selectedWeek, setSelectedWeek] = useState<number>(state.cursor.week);
+  const [confirmStartDay, setConfirmStartDay] = useState<{
+    week: number;
+    day: number;
+  } | null>(null);
+  const [webhookUrlDraft, setWebhookUrlDraft] = useState<string>(
+    state.settings.sheetsWebhookUrl
+  );
+  const [secretTokenDraft, setSecretTokenDraft] = useState<string>(
+    state.settings.sheetsSecretToken
+  );
+  const [showSecretToken, setShowSecretToken] = useState(false);
   const [showCodeGs, setShowCodeGs] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -70,6 +89,40 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  // Sync week browser when cursor week changes (e.g. backup restore or full reset)
+  useEffect(() => {
+    setSelectedWeek(state.cursor.week);
+  }, [state.cursor.week]);
+
+  // Sync buffered credentials when settings change externally (hydration/restore/reset)
+  useEffect(() => {
+    setWebhookUrlDraft(state.settings.sheetsWebhookUrl);
+  }, [state.settings.sheetsWebhookUrl]);
+
+  useEffect(() => {
+    setSecretTokenDraft(state.settings.sheetsSecretToken);
+  }, [state.settings.sheetsSecretToken]);
+
+  useEffect(() => {
+    if (!state.activeDraft) {
+      setConfirmStartDay(null);
+    }
+  }, [state.activeDraft]);
+
+  // Clean up any pending toast/copy timers on unmount
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const completedKeySet = new Set(state.sessions.map((s) => `${s.week}-${s.day}`));
 
@@ -77,16 +130,54 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
   const selectedPhase: PhaseNumber =
     selectedWeek <= 3 ? 1 : selectedWeek <= 8 ? 2 : 3;
 
+  const activeDraftLoggedSets = state.activeDraft
+    ? state.activeDraft.exercises.reduce(
+        (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
+        0
+      )
+    : 0;
+
+  const hasUnsavedSyncConfig =
+    webhookUrlDraft.trim() !== state.settings.sheetsWebhookUrl.trim() ||
+    secretTokenDraft.trim() !== state.settings.sheetsSecretToken.trim();
+
   const notify = (msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setStatusToast(msg);
-    setTimeout(() => setStatusToast(null), 3500);
+    toastTimerRef.current = window.setTimeout(() => {
+      setStatusToast(null);
+      toastTimerRef.current = null;
+    }, 3500);
+  };
+
+  const commitSyncSettings = (): { nextUrl: string; nextToken: string } => {
+    const nextUrl = webhookUrlDraft.trim();
+    const nextToken = secretTokenDraft.trim();
+    if (
+      nextUrl !== state.settings.sheetsWebhookUrl ||
+      nextToken !== state.settings.sheetsSecretToken
+    ) {
+      onUpdateSettings({
+        sheetsWebhookUrl: nextUrl,
+        sheetsSecretToken: nextToken,
+      });
+    }
+    return { nextUrl, nextToken };
   };
 
   const handleCopyCodeGs = async () => {
     try {
       await navigator.clipboard.writeText(CODE_GS_SCRIPT);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 2500);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCode(false);
+        copyTimerRef.current = null;
+      }, 2500);
     } catch {
       notify('Copy failed — select from the box below.');
     }
@@ -94,9 +185,19 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
 
   const handleExportJson = async () => {
     const dateTag = new Date().toISOString().slice(0, 10);
+    // Strip credentials and pending sync queue from portable JSON backups
+    const sanitizedExport: AppState = {
+      ...state,
+      syncQueue: [],
+      settings: {
+        ...state.settings,
+        sheetsWebhookUrl: '',
+        sheetsSecretToken: '',
+      },
+    };
     const mode = await shareOrDownloadFile(
       `bbm-rehab-backup-${dateTag}.json`,
-      JSON.stringify(state, null, 2),
+      JSON.stringify(sanitizedExport, null, 2),
       'application/json'
     );
     notify(mode === 'shared' ? 'Opened Share Sheet for backup' : 'JSON backup downloaded');
@@ -119,7 +220,10 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const imported = parseImportedBackup(String(reader.result || ''));
+        const imported = parseImportedBackup(
+          String(reader.result || ''),
+          state.settings
+        );
         onImportState(imported);
         notify(`Restored ${imported.sessions.length} workouts!`);
       } catch (err) {
@@ -131,11 +235,22 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
   };
 
   const handleRunTest = async () => {
+    const { nextUrl, nextToken } = commitSyncSettings();
+    if (!nextUrl) return;
     setTesting(true);
     setTestResult(null);
-    const msg = await onTestWebhook();
-    setTestResult(msg);
-    setTesting(false);
+    try {
+      const msg = await onTestWebhook(nextUrl, nextToken);
+      setTestResult(msg);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleManualSyncClick = () => {
+    commitSyncSettings();
+    setTestResult(null);
+    void onManualSync();
   };
 
   return (
@@ -211,7 +326,10 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                   <button
                     key={wk}
                     type="button"
-                    onClick={() => setSelectedWeek(wk)}
+                    onClick={() => {
+                      setConfirmStartDay(null);
+                      setSelectedWeek(wk);
+                    }}
                     className={`py-2 rounded-xl text-xs font-bold tnum border relative transition ${
                       selectedWeek === wk
                         ? 'bg-[#e11d48] border-[#e11d48] text-white'
@@ -241,6 +359,11 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
               const isDone = completedKeySet.has(`${d.week}-${d.day}`);
               const isNext =
                 state.cursor.week === d.week && state.cursor.day === d.day;
+              const isConfirmingOverwrite =
+                confirmStartDay?.week === d.week &&
+                confirmStartDay?.day === d.day &&
+                state.activeDraft !== null;
+
               return (
                 <div
                   key={`${d.week}-${d.day}`}
@@ -273,28 +396,66 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onStartSpecificDay(d.week, d.day)}
-                      className="flex-1 py-2.5 rounded-xl bg-[#e11d48] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 active:scale-95"
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      Start Now
-                    </button>
-                    {!isNext && (
+                  {isConfirmingOverwrite && state.activeDraft ? (
+                    <div className="p-3 rounded-2xl bg-[#11141a] border border-amber-500/40 space-y-2">
+                      <p className="text-xs text-amber-200 leading-snug">
+                        Replace active workout{' '}
+                        <span className="font-bold text-white">
+                          Wk {state.activeDraft.week} · Day {state.activeDraft.day}
+                        </span>{' '}
+                        ({activeDraftLoggedSets}{' '}
+                        {activeDraftLoggedSets === 1 ? 'set' : 'sets'} logged)?
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmStartDay(null)}
+                          className="py-2 rounded-xl bg-[#20242e] text-xs font-bold text-gray-300 active:scale-95"
+                        >
+                          Keep Active
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmStartDay(null);
+                            onStartSpecificDay(d.week, d.day);
+                          }}
+                          className="py-2 rounded-xl bg-rose-600 text-xs font-bold text-white active:scale-95"
+                        >
+                          Replace &amp; Start
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex gap-2">
                       <button
                         type="button"
                         onClick={() => {
-                          onSetCursor(d.week, d.day);
-                          notify(`Next Workout set to Week ${d.week} · Day ${d.day}`);
+                          if (state.activeDraft) {
+                            setConfirmStartDay({ week: d.week, day: d.day });
+                          } else {
+                            onStartSpecificDay(d.week, d.day);
+                          }
                         }}
-                        className="px-3.5 py-2.5 rounded-xl bg-[#20242e] border border-[#2f3646] text-xs font-semibold text-gray-200 active:scale-95"
+                        className="flex-1 py-2.5 rounded-xl bg-[#e11d48] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 active:scale-95"
                       >
-                        Set as Next
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        Start Now
                       </button>
-                    )}
-                  </div>
+                      {!isNext && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSetCursor(d.week, d.day);
+                            notify(`Next Workout set to Week ${d.week} · Day ${d.day}`);
+                          }}
+                          className="px-3.5 py-2.5 rounded-xl bg-[#20242e] border border-[#2f3646] text-xs font-semibold text-gray-200 active:scale-95"
+                        >
+                          Set as Next
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -376,39 +537,79 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
 
             <div className="space-y-2.5">
               <div>
-                <label className="block text-[11px] font-semibold text-gray-400 mb-1">
+                <label
+                  htmlFor="sheets-webhook-url"
+                  className="block text-[11px] font-semibold text-gray-400 mb-1"
+                >
                   Apps Script Web App URL
                 </label>
                 <input
+                  id="sheets-webhook-url"
                   type="url"
-                  value={state.settings.sheetsWebhookUrl}
-                  onChange={(e) =>
-                    onUpdateSettings({ sheetsWebhookUrl: e.target.value })
-                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={webhookUrlDraft}
+                  onChange={(e) => setWebhookUrlDraft(e.target.value)}
+                  onBlur={commitSyncSettings}
                   placeholder="https://script.google.com/macros/s/.../exec"
-                  className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-xs text-white placeholder:text-gray-600 focus:outline-none focus:border-rose-500"
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-600 focus:outline-none focus:border-rose-500"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-gray-400 mb-1">
+                <label
+                  htmlFor="sheets-secret-token"
+                  className="block text-[11px] font-semibold text-gray-400 mb-1"
+                >
                   Optional Secret Token (must match Code.gs if set)
                 </label>
-                <input
-                  type="text"
-                  value={state.settings.sheetsSecretToken}
-                  onChange={(e) =>
-                    onUpdateSettings({ sheetsSecretToken: e.target.value })
-                  }
-                  placeholder="Leave blank if unused"
-                  className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-xs text-white placeholder:text-gray-600 focus:outline-none focus:border-rose-500"
-                />
+                <div className="relative">
+                  <input
+                    id="sheets-secret-token"
+                    type={showSecretToken ? 'text' : 'password'}
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={secretTokenDraft}
+                    onChange={(e) => setSecretTokenDraft(e.target.value)}
+                    onBlur={commitSyncSettings}
+                    placeholder="Leave blank if unused"
+                    className="w-full pl-3 pr-11 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-600 focus:outline-none focus:border-rose-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecretToken((v) => !v)}
+                    aria-label={
+                      showSecretToken ? 'Hide secret token' : 'Show secret token'
+                    }
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-gray-400 hover:text-white"
+                  >
+                    {showSecretToken ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               </div>
+
+              {hasUnsavedSyncConfig && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    commitSyncSettings();
+                    notify('Sheets sync settings saved.');
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-emerald-500/20 border border-emerald-500/50 text-emerald-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 active:scale-95"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save Sync Settings
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={!state.settings.sheetsWebhookUrl.trim() || testing || !isOnline}
+                  disabled={!webhookUrlDraft.trim() || testing || !isOnline}
                   onClick={handleRunTest}
                   className="py-2.5 rounded-xl bg-[#20242e] border border-[#2f3646] text-xs font-bold text-gray-200 disabled:opacity-40 active:scale-95"
                 >
@@ -417,18 +618,36 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                 <button
                   type="button"
                   disabled={
-                    !state.settings.sheetsWebhookUrl.trim() ||
+                    !webhookUrlDraft.trim() ||
                     syncing ||
                     state.syncQueue.length === 0 ||
                     !isOnline
                   }
-                  onClick={() => onManualSync()}
+                  onClick={handleManualSyncClick}
                   className="py-2.5 rounded-xl bg-[#e11d48] text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 disabled:opacity-40 active:scale-95"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
                   Sync Now ({state.syncQueue.length})
                 </button>
               </div>
+
+              {unsyncedCount > 0 &&
+                onBackfillUnsynced &&
+                state.settings.sheetsWebhookUrl.trim() && (
+                  <button
+                    type="button"
+                    disabled={syncing || !isOnline}
+                    onClick={() => {
+                      commitSyncSettings();
+                      setTestResult(null);
+                      onBackfillUnsynced();
+                    }}
+                    className="w-full py-2.5 rounded-xl bg-[#20242e] border border-emerald-500/40 text-xs font-bold text-emerald-300 inline-flex items-center justify-center gap-1.5 disabled:opacity-40 active:scale-95"
+                  >
+                    <UploadCloud className="w-4 h-4" />
+                    Sync Unsynced History ({unsyncedCount})
+                  </button>
+                )}
 
               {(testResult || lastSyncMessage) && (
                 <p className="text-xs text-gray-300 bg-[#11141a] border border-[#242a38] rounded-xl px-3 py-2">
@@ -506,7 +725,7 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
           <section className="p-4 rounded-3xl bg-[#171a21] border border-[#2a303d] space-y-2.5">
             <h2 className="text-sm font-bold text-white">Offline Backup &amp; Export</h2>
             <p className="text-xs text-gray-400">
-              Save a JSON snapshot to iCloud Drive / Files anytime, or export your full log as CSV.
+              Save a JSON snapshot to iCloud Drive / Files anytime (excludes your Sheets URL &amp; secret token), or export your full log as CSV.
             </p>
             <div className="grid grid-cols-1 gap-2 pt-1">
               <button

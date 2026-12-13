@@ -1,73 +1,153 @@
 let sharedCtx: AudioContext | null = null;
+let visibilityListenerAttached = false;
+
+const STALE_RESUME_MS = 500;
+
+interface ToneSpec {
+  freq: number;
+  startOffsetSec: number;
+  durationSec: number;
+  gainPeak?: number;
+  type?: OscillatorType;
+}
+
+function needsResume(ctx: AudioContext): boolean {
+  const state = ctx.state as string;
+  return state === 'suspended' || state === 'interrupted';
+}
+
+function attachVisibilityListener(): void {
+  if (visibilityListenerAttached || typeof document === 'undefined') return;
+  visibilityListenerAttached = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && sharedCtx && needsResume(sharedCtx)) {
+      try {
+        sharedCtx.resume().catch(() => {});
+      } catch {
+        // Ignore resume errors when audio isn't unlocked yet
+      }
+    }
+  });
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return null;
-  if (!sharedCtx) {
+  if (!sharedCtx || sharedCtx.state === 'closed') {
     sharedCtx = new Ctx();
   }
-  if (sharedCtx.state === 'suspended') {
-    sharedCtx.resume().catch(() => {});
-  }
+  attachVisibilityListener();
   return sharedCtx;
 }
 
 export function unlockAudio(): void {
-  getAudioContext();
-}
-
-function playTone(
-  freq: number,
-  startOffsetSec: number,
-  durationSec: number,
-  gainPeak = 0.14,
-  type: OscillatorType = 'sine'
-): void {
   const ctx = getAudioContext();
   if (!ctx) return;
-  try {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, ctx.currentTime + startOffsetSec);
-
-    gain.gain.setValueAtTime(0.0001, ctx.currentTime + startOffsetSec);
-    gain.gain.exponentialRampToValueAtTime(gainPeak, ctx.currentTime + startOffsetSec + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + startOffsetSec + durationSec);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    osc.start(ctx.currentTime + startOffsetSec);
-    osc.stop(ctx.currentTime + startOffsetSec + durationSec + 0.02);
-  } catch {
-    // Audio blocked or unsupported — fail silently
+  if (needsResume(ctx)) {
+    try {
+      ctx.resume().catch(() => {});
+    } catch {
+      // Audio blocked or unsupported — fail silently
+    }
   }
+}
+
+function scheduleTone(ctx: AudioContext, baseTime: number, tone: ToneSpec): void {
+  const {
+    freq,
+    startOffsetSec,
+    durationSec,
+    gainPeak = 0.14,
+    type = 'sine',
+  } = tone;
+
+  const start = baseTime + startOffsetSec;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, start);
+
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.exponentialRampToValueAtTime(gainPeak, start + 0.015);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + durationSec);
+
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+
+  osc.start(start);
+  osc.stop(start + durationSec + 0.02);
+}
+
+function playSequence(tones: ToneSpec[]): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const trigger = () => {
+    try {
+      if (ctx.state !== 'running') return;
+      const baseTime = ctx.currentTime;
+      for (const tone of tones) {
+        scheduleTone(ctx, baseTime, tone);
+      }
+    } catch {
+      // Audio blocked or unsupported — fail silently
+    }
+  };
+
+  if (needsResume(ctx)) {
+    const requestedAt = Date.now();
+    try {
+      ctx
+        .resume()
+        .then(() => {
+          if (Date.now() - requestedAt > STALE_RESUME_MS) return;
+          trigger();
+        })
+        .catch(() => {
+          // Audio blocked or interrupted — fail silently
+        });
+    } catch {
+      // Audio blocked or unsupported — fail silently
+    }
+    return;
+  }
+
+  trigger();
 }
 
 export function playRestDoneChime(enabled: boolean): void {
   if (!enabled) return;
-  playTone(660, 0, 0.14, 0.12, 'sine');
-  playTone(880, 0.15, 0.22, 0.14, 'sine');
+  playSequence([
+    { freq: 660, startOffsetSec: 0, durationSec: 0.14, gainPeak: 0.12, type: 'sine' },
+    { freq: 880, startOffsetSec: 0.15, durationSec: 0.22, gainPeak: 0.14, type: 'sine' },
+  ]);
 }
 
 export function playSprintCue(enabled: boolean): void {
   if (!enabled) return;
-  playTone(987.77, 0, 0.1, 0.16, 'triangle');
-  playTone(987.77, 0.13, 0.1, 0.16, 'triangle');
-  playTone(1318.5, 0.26, 0.24, 0.18, 'triangle');
+  playSequence([
+    { freq: 987.77, startOffsetSec: 0, durationSec: 0.1, gainPeak: 0.16, type: 'triangle' },
+    { freq: 987.77, startOffsetSec: 0.13, durationSec: 0.1, gainPeak: 0.16, type: 'triangle' },
+    { freq: 1318.5, startOffsetSec: 0.26, durationSec: 0.24, gainPeak: 0.18, type: 'triangle' },
+  ]);
 }
 
 export function playEasyCue(enabled: boolean): void {
   if (!enabled) return;
-  playTone(587.33, 0, 0.16, 0.13, 'sine');
-  playTone(440, 0.18, 0.26, 0.13, 'sine');
+  playSequence([
+    { freq: 587.33, startOffsetSec: 0, durationSec: 0.16, gainPeak: 0.13, type: 'sine' },
+    { freq: 440, startOffsetSec: 0.18, durationSec: 0.26, gainPeak: 0.13, type: 'sine' },
+  ]);
 }
 
 export function playFinishChime(enabled: boolean): void {
   if (!enabled) return;
-  playTone(523.25, 0, 0.14, 0.13, 'sine');
-  playTone(659.25, 0.13, 0.14, 0.13, 'sine');
-  playTone(783.99, 0.26, 0.3, 0.15, 'sine');
+  playSequence([
+    { freq: 523.25, startOffsetSec: 0, durationSec: 0.14, gainPeak: 0.13, type: 'sine' },
+    { freq: 659.25, startOffsetSec: 0.13, durationSec: 0.14, gainPeak: 0.13, type: 'sine' },
+    { freq: 783.99, startOffsetSec: 0.26, durationSec: 0.3, gainPeak: 0.15, type: 'sine' },
+  ]);
 }

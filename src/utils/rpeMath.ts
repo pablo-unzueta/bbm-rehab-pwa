@@ -45,24 +45,43 @@ export function getRpePercentage(reps: number, rpe: number, preferTable = false)
 
 /**
  * Computes BBM Estimated 1RM (rounded up via Math.ceil, matching Excel ROUNDUP(..., 0)).
+ * Returns null for bodyweight and counterweight-assisted movements or non-finite inputs.
  */
 export function calculateE1RM(
   weight: number | null,
   reps: number,
-  rpe: number
+  rpe: number,
+  loadType?: LoadType
 ): number | null {
-  if (weight === null || weight <= 0 || reps <= 0 || rpe < 4 || rpe > 10) return null;
-  const pct = getBbmPolyPercentage(reps, rpe);
+  if (loadType === 'bw' || loadType === 'assisted') return null;
+  if (
+    weight === null ||
+    !Number.isFinite(weight) ||
+    !Number.isFinite(reps) ||
+    !Number.isFinite(rpe) ||
+    weight <= 0 ||
+    reps <= 0 ||
+    rpe < 4 ||
+    rpe > 10
+  ) {
+    return null;
+  }
+  const pct = getRpePercentage(reps, rpe, false);
+  if (!Number.isFinite(pct) || pct <= 0) return null;
   return Math.ceil(weight / pct);
 }
 
-export function roundToNearest(value: number, step = 5): number {
-  if (value <= 0) return 0;
-  return Math.max(step, Math.round(value / step) * step);
+export function roundToNearest(value: number, step = 5, allowZero = false): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 5;
+  const rounded = Math.round(value / safeStep) * safeStep;
+  return allowZero ? Math.max(0, rounded) : Math.max(safeStep, rounded);
 }
 
 /**
  * Suggests a target working weight in lbs (rounded to nearest 5 lb) from a known e1RM.
+ * Returns null for counterweight-assisted movements, 0 for bodyweight, and allows
+ * bw_plus targets below 2.5 lb to round down to 0 (bodyweight only).
  */
 export function suggestTargetWeight(
   e1rm: number | null,
@@ -70,14 +89,28 @@ export function suggestTargetWeight(
   targetRpe: number,
   loadType: LoadType
 ): number | null {
+  if (loadType === 'assisted') return null;
   if (loadType === 'bw') return 0;
-  if (e1rm === null || e1rm <= 0) return null;
+  if (
+    e1rm === null ||
+    !Number.isFinite(e1rm) ||
+    !Number.isFinite(targetReps) ||
+    !Number.isFinite(targetRpe) ||
+    e1rm <= 0 ||
+    targetReps <= 0 ||
+    targetRpe < 4 ||
+    targetRpe > 10
+  ) {
+    return null;
+  }
   const pct = getRpePercentage(targetReps, targetRpe, false);
-  return roundToNearest(e1rm * pct, 5);
+  if (!Number.isFinite(pct) || pct <= 0) return null;
+  return roundToNearest(e1rm * pct, 5, loadType === 'bw_plus');
 }
 
 /**
- * Generates Express Pin/Sled Warm-Up sets tailored for machines & upper-body dumbbells
+ * Generates Express Pin/Sled/DB/BW+ Warm-Up sets tailored for machines, dumbbells,
+ * assisted counterweight stacks, and weighted bodyweight movements
  * (NO empty 45 lb barbell assumptions!).
  */
 export function generateMachineWarmups(
@@ -88,21 +121,101 @@ export function generateMachineWarmups(
   isBonus = false,
   isSupersetPair = false
 ): WarmupSetLog[] {
-  // Floor / superset / bodyweight exercises need at most 1 quick prep check or none
+  // Floor / superset / bodyweight exercises need no weighted warm-up ramp
   if (isSupersetPair || loadType === 'bw') {
     return [];
   }
 
+  const safeReps = Number.isFinite(targetReps) && targetReps > 0 ? targetReps : 8;
+  const validTarget =
+    targetSet1Weight !== null && Number.isFinite(targetSet1Weight) && targetSet1Weight > 0
+      ? targetSet1Weight
+      : null;
+
+  // Counterweight-assisted machines: HIGHER pin weight = MORE assistance (easier)
+  if (loadType === 'assisted') {
+    const wuReps = isBonus ? 6 : 8;
+    if (
+      targetSet1Weight !== null &&
+      Number.isFinite(targetSet1Weight) &&
+      targetSet1Weight >= 0
+    ) {
+      const assistPin = roundToNearest(targetSet1Weight + 20, 5);
+      return [
+        {
+          id: 'wu-1',
+          label: `More Assist Prep · ${assistPin} lb pin × ${wuReps}`,
+          weight: assistPin,
+          reps: wuReps,
+          completed: false,
+        },
+      ];
+    }
+    return [
+      {
+        id: 'wu-1',
+        label: isBonus
+          ? 'More assist feeler (+15–20 lb pin) × 6'
+          : 'More assist prep (+15–20 lb pin) × 8',
+        weight: null,
+        reps: wuReps,
+        completed: false,
+      },
+    ];
+  }
+
+  // Bodyweight + optional plate/DB: always warm up with BW first; add 50% plate ramp only if >= 35 lb
+  if (loadType === 'bw_plus') {
+    if (isBonus) {
+      return [
+        {
+          id: 'wu-1',
+          label: 'BW Prep · BW × 6',
+          weight: 0,
+          reps: 6,
+          completed: false,
+        },
+      ];
+    }
+    const list: WarmupSetLog[] = [
+      {
+        id: 'wu-1',
+        label: 'BW Prep · BW × 8',
+        weight: 0,
+        reps: 8,
+        completed: false,
+      },
+    ];
+    if (validTarget !== null && validTarget >= 35) {
+      const plateRamp = roundToNearest(validTarget * 0.5, 5);
+      const rampReps = Math.min(5, Math.max(3, safeReps));
+      list.push({
+        id: 'wu-2',
+        label: `Plate Ramp · +${plateRamp} lb × ${rampReps}`,
+        weight: plateRamp,
+        reps: rampReps,
+        completed: false,
+      });
+    }
+    return list;
+  }
+
+  const isDb = loadType === 'db_per_hand';
+  const prepPrefix = isDb ? 'DB Prep' : 'Pin/Sled Prep';
+  const unit = isDb ? 'lb/hand' : 'lb';
+
   // Bonus exercises when already warmed up: just 1 fast feeler set
   if (isBonus) {
     const feeler =
-      targetSet1Weight && targetSet1Weight >= 20
-        ? roundToNearest(targetSet1Weight * 0.6, 5)
+      validTarget !== null && validTarget >= 20
+        ? roundToNearest(validTarget * 0.6, 5)
         : null;
     return [
       {
         id: 'wu-1',
-        label: feeler ? `Light prep · ${feeler} lb × 6` : 'Light feeler set · 6–8 reps',
+        label: feeler
+          ? `${prepPrefix} · ${feeler} ${unit} × 6`
+          : `${prepPrefix} · Light feeler × 6–8`,
         weight: feeler,
         reps: 6,
         completed: false,
@@ -110,14 +223,14 @@ export function generateMachineWarmups(
     ];
   }
 
-  // Phase 1 & 2: Set 1 starts at light RPE 4–5, so only 1 rapid light pin/sled ramp set is needed
+  // Phase 1 & 2: Set 1 starts at light RPE 4–5, so only 1 rapid light prep set is needed
   if (phase === 1 || phase === 2) {
-    if (targetSet1Weight && targetSet1Weight >= 20) {
-      const w1 = roundToNearest(targetSet1Weight * 0.55, 5);
+    if (validTarget !== null && validTarget >= 20) {
+      const w1 = roundToNearest(validTarget * 0.55, 5);
       return [
         {
           id: 'wu-1',
-          label: `Pin/Sled Prep · ${w1} lb × 8`,
+          label: `${prepPrefix} · ${w1} ${unit} × 8`,
           weight: w1,
           reps: 8,
           completed: false,
@@ -127,7 +240,7 @@ export function generateMachineWarmups(
     return [
       {
         id: 'wu-1',
-        label: 'Light Prep · ~50% × 8 reps',
+        label: `${prepPrefix} · ~50% × 8 reps`,
         weight: null,
         reps: 8,
         completed: false,
@@ -135,24 +248,24 @@ export function generateMachineWarmups(
     ];
   }
 
-  // Phase 3: heavier 5–8s starting at RPE 5–6 -> 2 rapid pin/sled ramp sets (~50% x 8, ~75% x 5)
-  const ramp2Reps = Math.min(5, Math.max(3, targetReps));
-  if (targetSet1Weight && targetSet1Weight >= 25) {
-    const w1 = roundToNearest(targetSet1Weight * 0.5, 5);
-    const w2 = roundToNearest(targetSet1Weight * 0.75, 5);
+  // Phase 3: heavier 5–8s starting at RPE 5–6 -> 2 rapid ramp sets (~50% x 8, ~75% x 5)
+  const ramp2Reps = Math.min(5, Math.max(3, safeReps));
+  if (validTarget !== null && validTarget >= 20) {
+    const w1 = roundToNearest(validTarget * 0.5, 5);
+    const w2 = roundToNearest(validTarget * 0.75, 5);
     const list: WarmupSetLog[] = [
       {
         id: 'wu-1',
-        label: `Ramp 1 · ${w1} lb × 8`,
+        label: `${prepPrefix} 1 · ${w1} ${unit} × 8`,
         weight: w1,
         reps: 8,
         completed: false,
       },
     ];
-    if (w2 > w1) {
+    if (w2 > w1 && w2 < validTarget) {
       list.push({
         id: 'wu-2',
-        label: `Ramp 2 · ${w2} lb × ${ramp2Reps}`,
+        label: `${prepPrefix} 2 · ${w2} ${unit} × ${ramp2Reps}`,
         weight: w2,
         reps: ramp2Reps,
         completed: false,
@@ -164,19 +277,39 @@ export function generateMachineWarmups(
   return [
     {
       id: 'wu-1',
-      label: 'Ramp 1 · Light (~50%) × 8',
+      label: `${prepPrefix} 1 · Light (~50%) × 8`,
       weight: null,
       reps: 8,
       completed: false,
     },
     {
       id: 'wu-2',
-      label: `Ramp 2 · Moderate (~75%) × ${ramp2Reps}`,
+      label: `${prepPrefix} 2 · Moderate (~75%) × ${ramp2Reps}`,
       weight: null,
       reps: ramp2Reps,
       completed: false,
     },
   ];
+}
+
+/**
+ * Returns true if any completed non-skipped set overshot the exercise's max active
+ * prescribed RPE (computed over !s.skipped) while at least one trailing unlogged
+ * (!completed && !skipped) set remains after it.
+ */
+export function hasOvershotTopRpe(sets: LoggedSet[]): boolean {
+  const activeSets = sets.filter((s) => !s.skipped);
+  if (activeSets.length === 0) return false;
+  const maxPrescribedRpe = Math.max(...activeSets.map((s) => s.targetRpe));
+  return sets.some(
+    (s, idx) =>
+      s.completed &&
+      !s.skipped &&
+      Number.isFinite(s.rpe) &&
+      s.rpe >= maxPrescribedRpe &&
+      s.rpe > s.targetRpe &&
+      sets.slice(idx + 1).some((rem) => !rem.completed && !rem.skipped)
+  );
 }
 
 export interface AutoregulationResult {
@@ -188,6 +321,8 @@ export interface AutoregulationResult {
 /**
  * Recalculates live session e1RM from a completed set and dynamically updates
  * suggested & pre-filled weights on remaining unlogged sets (never overwriting logged sets).
+ * Skips weight math for bodyweight and counterweight-assisted movements while preserving
+ * accurate top-RPE overshoot detection.
  */
 export function autoregulateRemainingSets(
   sets: LoggedSet[],
@@ -199,18 +334,26 @@ export function autoregulateRemainingSets(
     return { sets, liveE1rm: null, overshotTopRpe: false };
   }
 
-  const maxPrescribedRpe = Math.max(...sets.map((s) => s.targetRpe));
-  const overshotTopRpe =
-    completed.completed &&
-    completedIndex < sets.length - 1 &&
-    completed.rpe >= maxPrescribedRpe &&
-    completed.rpe > completed.targetRpe;
+  const overshotTopRpe = hasOvershotTopRpe(sets);
 
-  if (loadType === 'bw' || !completed.weight || completed.weight <= 0) {
+  if (
+    !completed.completed ||
+    completed.skipped ||
+    loadType === 'bw' ||
+    loadType === 'assisted' ||
+    completed.weight === null ||
+    !Number.isFinite(completed.weight) ||
+    completed.weight <= 0
+  ) {
     return { sets, liveE1rm: null, overshotTopRpe };
   }
 
-  const liveE1rm = calculateE1RM(completed.weight, completed.reps, completed.rpe);
+  const liveE1rm = calculateE1RM(
+    completed.weight,
+    completed.reps,
+    completed.rpe,
+    loadType
+  );
   if (!liveE1rm) {
     return { sets, liveE1rm: null, overshotTopRpe };
   }

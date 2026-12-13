@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Flame,
@@ -10,7 +10,12 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import type { AppState, GppLogEntry, GppPrescription } from '../types';
+import type {
+  ActiveGppTimerState,
+  AppState,
+  GppLogEntry,
+  GppPrescription,
+} from '../types';
 import { getGppForWeek, getPhaseForWeek } from '../data/program';
 import { formatClock } from '../utils/pacing';
 import {
@@ -24,16 +29,7 @@ interface GppViewProps {
   state: AppState;
   onLogGpp: (entry: Omit<GppLogEntry, 'entryId' | 'completedAt' | 'synced'>) => void;
   onDeleteGpp: (entryId: string) => void;
-}
-
-interface ActiveTimerState {
-  prescription: GppPrescription;
-  running: boolean;
-  elapsedBeforePauseSec: number;
-  resumedAtMs: number | null;
-  reps: number;
-  rpe: number;
-  notes: string;
+  onUpdateActiveGppTimer?: (next: ActiveGppTimerState | null) => void;
 }
 
 function getHiitPhase(
@@ -43,19 +39,27 @@ function getHiitPhase(
   stage: 'warmup' | 'sprint' | 'easy' | 'done';
   round: number;
   stageRemainingSec: number;
+  stageElapsedSec: number;
   totalSec: number;
 } {
   const intervalLen = cfg.sprintSec + cfg.easySec;
   const totalSec = cfg.warmupSec + cfg.rounds * intervalLen;
 
   if (elapsedSec >= totalSec) {
-    return { stage: 'done', round: cfg.rounds, stageRemainingSec: 0, totalSec };
+    return {
+      stage: 'done',
+      round: cfg.rounds,
+      stageRemainingSec: 0,
+      stageElapsedSec: Math.max(0, elapsedSec - totalSec),
+      totalSec,
+    };
   }
   if (elapsedSec < cfg.warmupSec) {
     return {
       stage: 'warmup',
       round: 0,
       stageRemainingSec: Math.ceil(cfg.warmupSec - elapsedSec),
+      stageElapsedSec: Math.max(0, elapsedSec),
       totalSec,
     };
   }
@@ -67,6 +71,7 @@ function getHiitPhase(
       stage: 'sprint',
       round: roundIdx + 1,
       stageRemainingSec: Math.ceil(cfg.sprintSec - inRound),
+      stageElapsedSec: inRound,
       totalSec,
     };
   }
@@ -74,11 +79,30 @@ function getHiitPhase(
     stage: 'easy',
     round: roundIdx + 1,
     stageRemainingSec: Math.ceil(intervalLen - inRound),
+    stageElapsedSec: inRound - cfg.sprintSec,
     totalSec,
   };
 }
 
-export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }) => {
+function resolvePrescription(
+  prescriptionId: string,
+  week: number
+): GppPrescription | null {
+  const exact = getGppForWeek(week).find((p) => p.id === prescriptionId);
+  if (exact) return exact;
+  for (const probeWeek of [1, 4, 9, 11]) {
+    const found = getGppForWeek(probeWeek).find((p) => p.id === prescriptionId);
+    if (found) return found;
+  }
+  return null;
+}
+
+export const GppView: React.FC<GppViewProps> = ({
+  state,
+  onLogGpp,
+  onDeleteGpp,
+  onUpdateActiveGppTimer,
+}) => {
   const currentWeek = state.cursor.week;
   const currentPhase = getPhaseForWeek(currentWeek);
   const prescriptions = useMemo(() => getGppForWeek(currentWeek), [currentWeek]);
@@ -90,86 +114,221 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
     [state.gppLogs, currentWeek]
   );
 
-  const [timer, setTimer] = useState<ActiveTimerState | null>(null);
+  // Fallback local timer state when App.tsx hasn't wired onUpdateActiveGppTimer
+  const [localTimer, setLocalTimer] = useState<ActiveGppTimerState | null>(
+    () => state.activeGppTimer ?? null
+  );
+  const timerState: ActiveGppTimerState | null = onUpdateActiveGppTimer
+    ? state.activeGppTimer
+    : localTimer;
+
+  const timerStateRef = useRef<ActiveGppTimerState | null>(timerState);
+  timerStateRef.current = timerState;
+
+  const setTimerState = useCallback(
+    (
+      updater:
+        | ActiveGppTimerState
+        | null
+        | ((prev: ActiveGppTimerState | null) => ActiveGppTimerState | null)
+    ) => {
+      const next =
+        typeof updater === 'function' ? updater(timerStateRef.current) : updater;
+      timerStateRef.current = next;
+      if (onUpdateActiveGppTimer) {
+        onUpdateActiveGppTimer(next);
+      } else {
+        setLocalTimer(next);
+      }
+    },
+    [onUpdateActiveGppTimer]
+  );
+
+  const activePrescription = useMemo(
+    () =>
+      timerState
+        ? resolvePrescription(timerState.prescriptionId, timerState.week)
+        : null,
+    [timerState?.prescriptionId, timerState?.week]
+  );
+
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pendingReplace, setPendingReplace] = useState<GppPrescription | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const lastStageRef = useRef<string>('');
   const finishAlertedRef = useRef(false);
+  const timerSectionRef = useRef<HTMLElement | null>(null);
 
+  const isRunning = Boolean(timerState?.running && activePrescription);
+
+  // Local 250ms tick ONLY while running (never writes to IDB/AppState on ticks)
   useEffect(() => {
-    if (!timer || !timer.running) return;
+    if (!isRunning) return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [timer]);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isRunning]);
 
-  const elapsedSec = useMemo(() => {
-    if (!timer) return 0;
+  const totalTargetSec = useMemo(() => {
+    if (!activePrescription) return 0;
+    if (activePrescription.timerMode === 'hiit' && activePrescription.hiitConfig) {
+      const cfg = activePrescription.hiitConfig;
+      return cfg.warmupSec + cfg.rounds * (cfg.sprintSec + cfg.easySec);
+    }
+    return activePrescription.durationMin * 60;
+  }, [activePrescription]);
+
+  const rawElapsedSec = useMemo(() => {
+    if (!timerState || !activePrescription) return 0;
     const live =
-      timer.running && timer.resumedAtMs
-        ? (nowMs - timer.resumedAtMs) / 1000
+      timerState.running && timerState.resumedAtMs
+        ? Math.max(0, (nowMs - timerState.resumedAtMs) / 1000)
         : 0;
-    return Math.max(0, timer.elapsedBeforePauseSec + live);
-  }, [timer, nowMs]);
+    return Math.max(0, timerState.elapsedBeforePauseSec + live);
+  }, [timerState, activePrescription, nowMs]);
 
-  const totalTargetSec = timer ? timer.prescription.durationMin * 60 : 0;
+  const elapsedSec =
+    totalTargetSec > 0 ? Math.min(rawElapsedSec, totalTargetSec) : rawElapsedSec;
   const remainingSec = Math.max(0, Math.ceil(totalTargetSec - elapsedSec));
+  const isTimerFinished = Boolean(
+    timerState && activePrescription && totalTargetSec > 0 && elapsedSec >= totalTargetSec
+  );
 
   const hiitInfo =
-    timer?.prescription.timerMode === 'hiit' && timer.prescription.hiitConfig
-      ? getHiitPhase(elapsedSec, timer.prescription.hiitConfig)
+    activePrescription?.timerMode === 'hiit' && activePrescription.hiitConfig
+      ? getHiitPhase(elapsedSec, activePrescription.hiitConfig)
       : null;
 
-  // Audio cues for HIIT transitions and timer completion
+  // Audio cues for latest reached HIIT stage + clean auto-stop & clamp at target completion
   useEffect(() => {
-    if (!timer || !timer.running) return;
+    if (!timerState || !activePrescription || !timerState.running) return;
+
+    if (totalTargetSec > 0 && rawElapsedSec >= totalTargetSec) {
+      if (!finishAlertedRef.current) {
+        finishAlertedRef.current = true;
+        playFinishChime(state.settings.soundEnabled);
+      }
+      if (hiitInfo) {
+        lastStageRef.current = `done-${hiitInfo.round}`;
+      }
+      setTimerState((prev) =>
+        prev && prev.running
+          ? {
+              ...prev,
+              running: false,
+              elapsedBeforePauseSec: totalTargetSec,
+              resumedAtMs: null,
+            }
+          : prev
+      );
+      return;
+    }
+
     if (hiitInfo) {
       const key = `${hiitInfo.stage}-${hiitInfo.round}`;
       if (lastStageRef.current && lastStageRef.current !== key) {
-        if (hiitInfo.stage === 'sprint') {
-          playSprintCue(state.settings.soundEnabled);
-        } else if (hiitInfo.stage === 'easy') {
-          playEasyCue(state.settings.soundEnabled);
-        } else if (hiitInfo.stage === 'done') {
-          playFinishChime(state.settings.soundEnabled);
+        // Only chime when transitioning near the stage boundary (suppress stale mid-stage lock-jumps)
+        if (hiitInfo.stageElapsedSec <= 3) {
+          if (hiitInfo.stage === 'sprint') {
+            playSprintCue(state.settings.soundEnabled);
+          } else if (hiitInfo.stage === 'easy') {
+            playEasyCue(state.settings.soundEnabled);
+          }
         }
       }
       lastStageRef.current = key;
-    } else if (remainingSec === 0 && !finishAlertedRef.current) {
-      finishAlertedRef.current = true;
-      playFinishChime(state.settings.soundEnabled);
     }
-  }, [timer, hiitInfo, remainingSec, state.settings.soundEnabled]);
+  }, [
+    timerState,
+    activePrescription,
+    hiitInfo,
+    rawElapsedSec,
+    totalTargetSec,
+    state.settings.soundEnabled,
+    setTimerState,
+  ]);
 
-  const openTimerFor = (p: GppPrescription) => {
+  const scrollTimerIntoView = () => {
+    window.requestAnimationFrame(() => {
+      if (timerSectionRef.current) {
+        timerSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    });
+  };
+
+  const commitOpenTimer = (p: GppPrescription) => {
     unlockAudio();
     lastStageRef.current = '';
     finishAlertedRef.current = false;
+    setPendingReplace(null);
     setNowMs(Date.now());
-    setTimer({
-      prescription: p,
+    setTimerState({
+      prescriptionId: p.id,
+      week: currentWeek,
       running: false,
       elapsedBeforePauseSec: 0,
       resumedAtMs: null,
       reps: 0,
       rpe: p.timerMode === 'hiit' ? 9 : 7,
       notes: p.suggestedExercises?.[0] ?? '',
+      skippedWarmupSec: 0,
     });
+    scrollTimerIntoView();
+  };
+
+  const openTimerFor = (p: GppPrescription) => {
+    if (timerState && activePrescription) {
+      if (timerState.prescriptionId === p.id) {
+        setPendingReplace(null);
+        scrollTimerIntoView();
+        return;
+      }
+      const hasProgress =
+        timerState.running || elapsedSec > 0 || timerState.reps > 0;
+      if (hasProgress) {
+        setPendingReplace(p);
+        return;
+      }
+    }
+    commitOpenTimer(p);
   };
 
   const toggleRun = () => {
-    if (!timer) return;
+    if (!timerState || !activePrescription) return;
     unlockAudio();
     const now = Date.now();
     setNowMs(now);
-    if (timer.running) {
-      setTimer({
-        ...timer,
+    if (timerState.running) {
+      setTimerState({
+        ...timerState,
         running: false,
         elapsedBeforePauseSec: elapsedSec,
         resumedAtMs: null,
       });
+    } else if (isTimerFinished) {
+      lastStageRef.current = '';
+      finishAlertedRef.current = false;
+      setTimerState({
+        ...timerState,
+        running: true,
+        elapsedBeforePauseSec: 0,
+        resumedAtMs: now,
+        skippedWarmupSec: 0,
+      });
     } else {
-      setTimer({
-        ...timer,
+      setTimerState({
+        ...timerState,
         running: true,
         resumedAtMs: now,
       });
@@ -177,38 +336,51 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
   };
 
   const skipHiitWarmup = () => {
-    if (!timer?.prescription.hiitConfig) return;
+    if (!timerState || !activePrescription?.hiitConfig) return;
+    const warmupSec = activePrescription.hiitConfig.warmupSec;
+    if (elapsedSec >= warmupSec) return;
     const now = Date.now();
+    const skippedDelta = Math.max(0, warmupSec - elapsedSec);
     setNowMs(now);
     lastStageRef.current = 'warmup-0';
-    setTimer({
-      ...timer,
-      elapsedBeforePauseSec: timer.prescription.hiitConfig.warmupSec,
-      resumedAtMs: timer.running ? now : null,
-    });
+    setTimerState((prev) =>
+      prev
+        ? {
+            ...prev,
+            elapsedBeforePauseSec: warmupSec,
+            resumedAtMs: prev.running ? now : null,
+            skippedWarmupSec: (prev.skippedWarmupSec ?? 0) + skippedDelta,
+          }
+        : null
+    );
   };
 
   const handleSaveTimerLog = () => {
-    if (!timer) return;
+    if (!timerState || !activePrescription) return;
+    const skipped = timerState.skippedWarmupSec ?? 0;
+    const actualWorkedSec = Math.max(0, elapsedSec - skipped);
+    const fallbackSec = Math.max(60, totalTargetSec - skipped);
     const loggedMins = Math.max(
       1,
-      Math.round(elapsedSec > 30 ? elapsedSec / 60 : timer.prescription.durationMin)
+      Math.round((actualWorkedSec > 30 ? actualWorkedSec : fallbackSec) / 60)
     );
+    const logWeek = timerState.week;
     onLogGpp({
-      phase: currentPhase,
-      week: currentWeek,
-      prescriptionId: timer.prescription.id,
-      category: timer.prescription.category,
-      title: timer.prescription.title,
+      phase: getPhaseForWeek(logWeek),
+      week: logWeek,
+      prescriptionId: activePrescription.id,
+      category: activePrescription.category,
+      title: activePrescription.title,
       durationMin: loggedMins,
       totalReps:
-        timer.prescription.timerMode === 'amrap' || timer.reps > 0
-          ? timer.reps
+        activePrescription.timerMode === 'amrap' || timerState.reps > 0
+          ? timerState.reps
           : undefined,
-      rpe: timer.rpe,
-      notes: timer.notes.trim(),
+      rpe: timerState.rpe,
+      notes: timerState.notes.trim(),
     });
-    setTimer(null);
+    setPendingReplace(null);
+    setTimerState(null);
   };
 
   const getBestAmrapReps = (prescriptionId: string): number | null => {
@@ -233,12 +405,13 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
       </div>
 
       {/* Active Interactive GPP Timer Panel */}
-      {timer && (
+      {timerState && activePrescription && (
         <section
-          className={`p-5 rounded-3xl border space-y-4 shadow-xl transition-colors ${
+          ref={timerSectionRef}
+          className={`p-5 rounded-3xl border space-y-4 shadow-xl transition-colors scroll-mt-4 ${
             hiitInfo?.stage === 'sprint'
               ? 'bg-rose-950/60 border-rose-500'
-              : hiitInfo?.stage === 'easy'
+              : hiitInfo?.stage === 'easy' || isTimerFinished
               ? 'bg-emerald-950/40 border-emerald-500/60'
               : 'bg-[#171a21] border-rose-500/50'
           }`}
@@ -250,17 +423,22 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
                   ? hiitInfo.stage === 'warmup'
                     ? 'HIIT · Easy Warm-Up (4 min)'
                     : hiitInfo.stage === 'sprint'
-                    ? `HIIT · Round ${hiitInfo.round}/${timer.prescription.hiitConfig?.rounds} · SPRINT!`
+                    ? `HIIT · Round ${hiitInfo.round}/${activePrescription.hiitConfig?.rounds} · SPRINT!`
                     : hiitInfo.stage === 'easy'
-                    ? `HIIT · Round ${hiitInfo.round}/${timer.prescription.hiitConfig?.rounds} · Easy Spin`
+                    ? `HIIT · Round ${hiitInfo.round}/${activePrescription.hiitConfig?.rounds} · Easy Spin`
                     : 'HIIT Complete!'
-                  : `${timer.prescription.title} · ${timer.prescription.rpeTarget}`}
+                  : isTimerFinished
+                  ? `${activePrescription.title} · Complete!`
+                  : `${activePrescription.title} · ${activePrescription.rpeTarget}`}
               </span>
-              <h2 className="text-lg font-bold text-white">{timer.prescription.title}</h2>
+              <h2 className="text-lg font-bold text-white">{activePrescription.title}</h2>
             </div>
             <button
               type="button"
-              onClick={() => setTimer(null)}
+              onClick={() => {
+                setPendingReplace(null);
+                setTimerState(null);
+              }}
               className="text-xs font-semibold text-gray-400 px-2.5 py-1 rounded-lg bg-[#20242e]"
             >
               Close
@@ -292,20 +470,20 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
           </div>
 
           {/* HIIT Round Dots */}
-          {hiitInfo && timer.prescription.hiitConfig && (
+          {hiitInfo && activePrescription.hiitConfig && (
             <div className="flex justify-center gap-1.5">
-              {Array.from({ length: timer.prescription.hiitConfig.rounds }).map((_, i) => {
+              {Array.from({ length: activePrescription.hiitConfig.rounds }).map((_, i) => {
                 const rNum = i + 1;
-                const active = hiitInfo.round === rNum;
-                const done = hiitInfo.round > rNum || hiitInfo.stage === 'done';
+                const done = hiitInfo.stage === 'done' || hiitInfo.round > rNum;
+                const active = !done && hiitInfo.round === rNum;
                 return (
                   <span
                     key={rNum}
                     className={`h-2.5 rounded-full transition-all ${
-                      active
-                        ? 'w-6 bg-rose-500'
-                        : done
+                      done
                         ? 'w-2.5 bg-emerald-400'
+                        : active
+                        ? 'w-6 bg-rose-500'
                         : 'w-2.5 bg-[#2c3344]'
                     }`}
                   />
@@ -321,14 +499,18 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
               onClick={toggleRun}
               className="flex-1 py-3.5 rounded-2xl bg-[#e11d48] text-white font-bold text-sm flex items-center justify-center gap-2 active:scale-95"
             >
-              {timer.running ? (
+              {timerState.running ? (
                 <>
                   <Pause className="w-4 h-4 fill-current" /> Pause
                 </>
               ) : (
                 <>
                   <Play className="w-4 h-4 fill-current" />{' '}
-                  {elapsedSec > 0 ? 'Resume' : 'Start Timer'}
+                  {isTimerFinished
+                    ? 'Restart Timer'
+                    : elapsedSec > 0
+                    ? 'Resume'
+                    : 'Start Timer'}
                 </>
               )}
             </button>
@@ -337,11 +519,13 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
               onClick={() => {
                 lastStageRef.current = '';
                 finishAlertedRef.current = false;
-                setTimer({
-                  ...timer,
+                setNowMs(Date.now());
+                setTimerState({
+                  ...timerState,
                   running: false,
                   elapsedBeforePauseSec: 0,
                   resumedAtMs: null,
+                  skippedWarmupSec: 0,
                 });
               }}
               className="p-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d] text-gray-300 active:scale-95"
@@ -352,13 +536,13 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
           </div>
 
           {/* AMRAP / Sets Rep Tally */}
-          {(timer.prescription.timerMode === 'amrap' ||
-            timer.prescription.timerMode === 'sets') && (
+          {(activePrescription.timerMode === 'amrap' ||
+            activePrescription.timerMode === 'sets') && (
             <div className="p-3.5 rounded-2xl bg-[#101319] border border-[#262d3b] space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-gray-300">Total Reps Tally</span>
                 <span className="text-2xl font-extrabold text-emerald-400 tnum">
-                  {timer.reps} reps
+                  {timerState.reps} reps
                 </span>
               </div>
               <div className="grid grid-cols-4 gap-1.5">
@@ -367,7 +551,7 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
                     key={delta}
                     type="button"
                     onClick={() =>
-                      setTimer((prev) =>
+                      setTimerState((prev) =>
                         prev ? { ...prev, reps: Math.max(0, prev.reps + delta) } : null
                       )
                     }
@@ -382,15 +566,15 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
 
           {/* Exercise / Modality Note + RPE + Save */}
           <div className="space-y-2.5">
-            {timer.prescription.suggestedExercises && (
+            {activePrescription.suggestedExercises && (
               <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-                {timer.prescription.suggestedExercises.map((ex) => (
+                {activePrescription.suggestedExercises.map((ex) => (
                   <button
                     key={ex}
                     type="button"
-                    onClick={() => setTimer({ ...timer, notes: ex })}
+                    onClick={() => setTimerState({ ...timerState, notes: ex })}
                     className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 border ${
-                      timer.notes === ex
+                      timerState.notes === ex
                         ? 'bg-rose-500/20 border-rose-500 text-rose-200'
                         : 'bg-[#20242e] border-[#2a303d] text-gray-300'
                     }`}
@@ -403,10 +587,11 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
 
             <input
               type="text"
-              value={timer.notes}
-              onChange={(e) => setTimer({ ...timer, notes: e.target.value })}
+              aria-label="Modality or exercise notes"
+              value={timerState.notes}
+              onChange={(e) => setTimerState({ ...timerState, notes: e.target.value })}
               placeholder="Modality / exercise / pin weight (e.g. Bike, Lat Pulldown 90 lb)"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-sm text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
             />
 
             <div className="flex items-center justify-between gap-2">
@@ -416,9 +601,9 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
                   <button
                     key={v}
                     type="button"
-                    onClick={() => setTimer({ ...timer, rpe: v })}
+                    onClick={() => setTimerState({ ...timerState, rpe: v })}
                     className={`w-9 py-1.5 rounded-lg text-xs font-bold tnum ${
-                      timer.rpe === v
+                      timerState.rpe === v
                         ? 'bg-[#e11d48] text-white'
                         : 'bg-[#20242e] text-gray-300'
                     }`}
@@ -447,6 +632,8 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
           const doneCount = weekLogs.filter((l) => l.prescriptionId === p.id).length;
           const isComplete = doneCount >= p.targetPerWeek;
           const bestReps = p.timerMode === 'amrap' ? getBestAmrapReps(p.id) : null;
+          const isCurrentlyOpen = timerState?.prescriptionId === p.id;
+          const isPendingReplace = pendingReplace?.id === p.id;
 
           return (
             <div
@@ -484,35 +671,62 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
                 </span>
               </div>
 
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => openTimerFor(p)}
-                  className="flex-1 py-2.5 rounded-2xl bg-[#e11d48] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  Open {p.durationMin}m Timer
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onLogGpp({
-                      phase: currentPhase,
-                      week: currentWeek,
-                      prescriptionId: p.id,
-                      category: p.category,
-                      title: p.title,
-                      durationMin: p.durationMin,
-                      rpe: p.timerMode === 'hiit' ? 9 : 7,
-                      notes: 'Quick check-off',
-                    })
-                  }
-                  className="px-3.5 py-2.5 rounded-2xl bg-[#20242e] border border-[#2f3646] text-xs font-bold text-gray-200 inline-flex items-center gap-1 active:scale-95"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Quick Log
-                </button>
-              </div>
+              {isPendingReplace && activePrescription ? (
+                <div className="p-3 rounded-2xl bg-[#101319] border border-amber-500/40 space-y-2">
+                  <p className="text-xs text-amber-200 leading-snug">
+                    Replace active{' '}
+                    <span className="font-bold text-white">{activePrescription.title}</span>{' '}
+                    timer ({formatClock(elapsedSec)}
+                    {timerState && timerState.reps > 0 ? ` · ${timerState.reps} reps` : ''})?
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPendingReplace(null)}
+                      className="py-2 rounded-xl bg-[#20242e] text-xs font-bold text-gray-300 active:scale-95"
+                    >
+                      Keep Current
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => commitOpenTimer(p)}
+                      className="py-2 rounded-xl bg-rose-600 text-xs font-bold text-white active:scale-95"
+                    >
+                      Replace Timer
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openTimerFor(p)}
+                    className="flex-1 py-2.5 rounded-2xl bg-[#e11d48] text-white text-xs font-bold flex items-center justify-center gap-1.5 active:scale-95"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    {isCurrentlyOpen ? 'View Active Timer' : `Open ${p.durationMin}m Timer`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onLogGpp({
+                        phase: currentPhase,
+                        week: currentWeek,
+                        prescriptionId: p.id,
+                        category: p.category,
+                        title: p.title,
+                        durationMin: p.durationMin,
+                        rpe: p.timerMode === 'hiit' ? 9 : 7,
+                        notes: 'Quick check-off',
+                      })
+                    }
+                    className="px-3.5 py-2.5 rounded-2xl bg-[#20242e] border border-[#2f3646] text-xs font-bold text-gray-200 inline-flex items-center gap-1 active:scale-95"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Quick Log
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
@@ -524,33 +738,58 @@ export const GppView: React.FC<GppViewProps> = ({ state, onLogGpp, onDeleteGpp }
           <p className="text-xs font-bold uppercase tracking-wider text-gray-400">
             Logged in Week {currentWeek}
           </p>
-          {weekLogs.map((log) => (
-            <div
-              key={log.entryId}
-              className="px-4 py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] flex items-center justify-between gap-2"
-            >
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-white truncate">{log.title}</p>
-                <p className="text-xs text-gray-400 tnum">
-                  {new Date(log.completedAt).toLocaleDateString(undefined, {
-                    month: 'short',
-                    day: 'numeric',
-                  })}{' '}
-                  · {log.durationMin}m · RPE {log.rpe}
-                  {log.totalReps ? ` · ${log.totalReps} reps` : ''}
-                  {log.notes ? ` · ${log.notes}` : ''}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onDeleteGpp(log.entryId)}
-                className="p-2 rounded-xl text-gray-500 hover:text-rose-400"
-                aria-label="Delete GPP entry"
+          {weekLogs.map((log) => {
+            const isConfirmingDelete = confirmDeleteId === log.entryId;
+            return (
+              <div
+                key={log.entryId}
+                className="px-4 py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] flex items-center justify-between gap-2"
               >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">{log.title}</p>
+                  <p className="text-xs text-gray-400 tnum">
+                    {new Date(log.completedAt).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                    })}{' '}
+                    · {log.durationMin}m · RPE {log.rpe}
+                    {log.totalReps ? ` · ${log.totalReps} reps` : ''}
+                    {log.notes ? ` · ${log.notes}` : ''}
+                  </p>
+                </div>
+                {isConfirmingDelete ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(null)}
+                      className="px-2.5 py-1.5 rounded-xl bg-[#20242e] text-xs font-semibold text-gray-300 active:scale-95"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteGpp(log.entryId);
+                        setConfirmDeleteId(null);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-rose-600 text-xs font-bold text-white active:scale-95"
+                    >
+                      Confirm?
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(log.entryId)}
+                    className="p-2 rounded-xl text-gray-500 hover:text-rose-400 shrink-0"
+                    aria-label="Delete GPP entry"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </section>
       )}
     </div>

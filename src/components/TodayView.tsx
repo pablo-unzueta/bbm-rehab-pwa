@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -11,6 +11,7 @@ import {
   Play,
   ShieldCheck,
   Sparkles,
+  X,
 } from 'lucide-react';
 import type { AppState, CompletedSession } from '../types';
 import { getDayPrescription, getGppForWeek, PHASE_META } from '../data/program';
@@ -22,7 +23,8 @@ interface TodayViewProps {
   isOnline: boolean;
   onStartNextWorkout: () => void;
   onResumeDraft: () => void;
-  onAnswer24hFlare: (sessionId: string, status: 'ok' | 'flared') => void;
+  onDiscardDraft?: () => void;
+  onAnswer24hFlare: (sessionId: string, status: 'ok' | 'flared' | 'dismissed') => void;
   onOpenGpp: () => void;
   onOpenProgram: () => void;
 }
@@ -32,6 +34,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   isOnline,
   onStartNextWorkout,
   onResumeDraft,
+  onDiscardDraft,
   onAnswer24hFlare,
   onOpenGpp,
   onOpenProgram,
@@ -40,7 +43,29 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const nextDay = getDayPrescription(cursor.week, cursor.day);
   const phaseInfo = PHASE_META[nextDay.phase];
 
-  const pending24h = findPending24hCheckSession(sessions, Date.now());
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  // Refresh clock whenever the PWA returns to foreground so overnight 24h check-in appears immediately
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeDraft) {
+      setConfirmDiscard(false);
+    }
+  }, [activeDraft]);
+
+  const pending24h = findPending24hCheckSession(sessions, nowMs);
   const latestSession: CompletedSession | null =
     sessions.length > 0
       ? [...sessions].sort((a, b) => b.completedAt - a.completedAt)[0]
@@ -49,7 +74,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const recentFlareWarning =
     latestSession &&
     (latestSession.flare24h === 'flared' || !latestSession.functionOk) &&
-    Date.now() - latestSession.completedAt < 5 * 24 * 60 * 60 * 1000;
+    nowMs - latestSession.completedAt < 5 * 24 * 60 * 60 * 1000;
 
   // Resolve displayed exercises with any phase overrides
   const previewCoreSlots = nextDay.slots
@@ -94,20 +119,31 @@ export const TodayView: React.FC<TodayViewProps> = ({
       {/* 24-Hour Follow-Up Banner (BBM Rule #2) */}
       {pending24h && (
         <div className="p-4 rounded-3xl bg-gradient-to-br from-[#1f2433] to-[#171a21] border border-rose-500/40 space-y-3">
-          <div className="flex items-start gap-2.5">
-            <Activity className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-rose-300">
-                24-Hour Back Check-In (BBM Rule #2)
-              </p>
-              <p className="text-sm text-gray-200 mt-0.5 leading-snug">
-                How is your back feeling after{' '}
-                <span className="font-semibold text-white">
-                  Wk {pending24h.week} Day {pending24h.day}
-                </span>
-                ?
-              </p>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Activity className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold uppercase tracking-wider text-rose-300">
+                  24-Hour Back Check-In (BBM Rule #2)
+                </p>
+                <p className="text-sm text-gray-200 mt-0.5 leading-snug">
+                  How is your back feeling after{' '}
+                  <span className="font-semibold text-white">
+                    Wk {pending24h.week} Day {pending24h.day}
+                  </span>
+                  ?
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => onAnswer24hFlare(pending24h.sessionId, 'dismissed')}
+              aria-label="Dismiss 24-hour check-in"
+              title="Dismiss"
+              className="p-1.5 -mt-1 -mr-1 rounded-xl text-gray-400 hover:text-gray-200 hover:bg-[#242a38] transition shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -172,6 +208,42 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <Play className="w-5 h-5 fill-current" />
             Resume Active Workout
           </button>
+
+          {onDiscardDraft &&
+            (!confirmDiscard ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDiscard(true)}
+                className="w-full py-1.5 text-xs font-semibold text-gray-400 hover:text-rose-300 transition"
+              >
+                Discard Draft
+              </button>
+            ) : (
+              <div className="p-3 rounded-2xl bg-[#11141a] border border-rose-500/40 space-y-2">
+                <p className="text-xs font-semibold text-rose-200 text-center">
+                  Discard Draft? Unsaved sets in this workout will be lost.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDiscard(false)}
+                    className="py-2 rounded-xl bg-[#20242e] text-xs font-bold text-gray-300 active:scale-95"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      onDiscardDraft();
+                    }}
+                    className="py-2 rounded-xl bg-rose-600 text-xs font-bold text-white active:scale-95"
+                  >
+                    Discard Draft?
+                  </button>
+                </div>
+              </div>
+            ))}
         </div>
       ) : (
         <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1a1f2b] to-[#171a21] border border-[#2c3344] space-y-4 shadow-xl">

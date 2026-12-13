@@ -18,8 +18,15 @@ export function getLatestE1rmForExercise(
   for (const session of sorted) {
     for (const ex of session.exercises) {
       if (ex.exerciseId !== exerciseId) continue;
+      if (ex.loadType === 'bw' || ex.loadType === 'assisted') continue;
       const e1rms = ex.sets
-        .filter((s) => s.completed && s.e1rm && s.e1rm > 0)
+        .filter(
+          (s) =>
+            s.completed &&
+            typeof s.e1rm === 'number' &&
+            Number.isFinite(s.e1rm) &&
+            s.e1rm > 0
+        )
         .map((s) => s.e1rm as number);
       if (e1rms.length > 0) {
         return Math.max(...e1rms);
@@ -38,7 +45,13 @@ export function getLastUsedWeightForExercise(
     for (const ex of session.exercises) {
       if (ex.exerciseId !== exerciseId) continue;
       const weights = ex.sets
-        .filter((s) => s.completed && s.weight !== null && s.weight > 0)
+        .filter(
+          (s) =>
+            s.completed &&
+            s.weight !== null &&
+            Number.isFinite(s.weight) &&
+            (ex.loadType === 'assisted' ? s.weight >= 0 : s.weight > 0)
+        )
         .map((s) => s.weight as number);
       if (weights.length > 0) return weights[0];
     }
@@ -58,15 +71,25 @@ export function buildWorkoutDraft(
     const overrideKey = `p${prescription.phase}:${slot.slotId}`;
     const resolvedId = settings.phaseExerciseOverrides[overrideKey] || slot.defaultExerciseId;
     const def = getExerciseById(resolvedId, settings.customExercises);
-    const latestE1rm = getLatestE1rmForExercise(def.id, sessions);
+    const latestE1rm =
+      def.loadType === 'assisted' || def.loadType === 'bw'
+        ? null
+        : getLatestE1rmForExercise(def.id, sessions);
+    const lastAssistedWeight =
+      def.loadType === 'assisted'
+        ? getLastUsedWeightForExercise(def.id, sessions)
+        : null;
 
     const sets = slot.sets.map((sp, idx) => {
-      const suggested = suggestTargetWeight(
-        latestE1rm,
-        sp.targetReps,
-        sp.targetRpe,
-        def.loadType
-      );
+      const suggested =
+        def.loadType === 'assisted'
+          ? lastAssistedWeight
+          : suggestTargetWeight(
+              latestE1rm,
+              sp.targetReps,
+              sp.targetRpe,
+              def.loadType
+            );
       return {
         id: `${slot.slotId}-s${idx + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         setNumber: idx + 1,
@@ -120,9 +143,14 @@ export function buildWorkoutDraft(
 
 /**
  * Returns whether finishing this (week, day) triggers the Phase 1 Repeat vs. Advance prompt.
+ * Only prompts while the program cursor is still in Phase 1 (cursorWeek <= 3).
  */
-export function shouldPromptPhase1Gate(week: number, day: number): boolean {
-  return (week === 1 || week === 2) && day === 3;
+export function shouldPromptPhase1Gate(
+  week: number,
+  day: number,
+  cursorWeek = week
+): boolean {
+  return cursorWeek <= 3 && (week === 1 || week === 2) && day === 3;
 }
 
 export function advanceCursorAfterSession(
@@ -131,6 +159,14 @@ export function advanceCursorAfterSession(
   completedDay: number,
   phase1Decision?: 'repeat' | 'advance_phase2'
 ): ProgramCursor {
+  // Never regress the program cursor on backward replays of earlier workouts
+  if (
+    completedWeek < current.week ||
+    (completedWeek === current.week && completedDay < current.day)
+  ) {
+    return current;
+  }
+
   if (phase1Decision === 'advance_phase2') {
     return {
       week: 4,
@@ -148,7 +184,6 @@ export function advanceCursorAfterSession(
     };
   }
 
-  // Only auto-advance if the user completed the cursor's current (or later) session
   const daysThisWeek = getDaysInWeek(completedWeek).length;
   if (completedDay < daysThisWeek) {
     return {
@@ -178,22 +213,23 @@ export function advanceCursorAfterSession(
 }
 
 /**
- * Finds the most recent completed session eligible for the 24-hour flare check banner
- * (between 18 hours and 72 hours after completion, still 'pending').
+ * Finds the most recent completed session if it is eligible for the 24-hour flare check
+ * banner (between 18 hours and 96 hours after completion, still 'pending').
+ * Inspects only the latest session so newer workouts supersede stale prompts.
  */
 export function findPending24hCheckSession(
   sessions: CompletedSession[],
   nowMs: number
 ): CompletedSession | null {
+  if (sessions.length === 0) return null;
   const MIN_MS = 18 * 60 * 60 * 1000;
-  const MAX_MS = 72 * 60 * 60 * 1000;
+  const MAX_MS = 96 * 60 * 60 * 1000;
   const sorted = [...sessions].sort((a, b) => b.completedAt - a.completedAt);
-  for (const s of sorted) {
-    if (s.flare24h !== 'pending') continue;
-    const elapsed = nowMs - s.completedAt;
-    if (elapsed >= MIN_MS && elapsed <= MAX_MS) {
-      return s;
-    }
+  const latest = sorted[0];
+  if (!latest || latest.flare24h !== 'pending') return null;
+  const elapsed = nowMs - latest.completedAt;
+  if (elapsed >= MIN_MS && elapsed <= MAX_MS) {
+    return latest;
   }
   return null;
 }
