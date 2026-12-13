@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg-base: #0f1115;
+  --color-bg-surface: #171a21;
+  --color-bg-elevated: #20242e;
+  --color-border-subtle: #2a303d;
+  --color-accent: #e11d48;
+  --color-accent-hover: #f43f5e;
+  --color-ok: #10b981;
+  --color-warn: #f59e0b;
+}
+
+:root {
+  color-scheme: dark;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+html,
+body {
+  background-color: #0f1115;
+  color: #f3f4f6;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.safe-top {
+  padding-top: max(12px, var(--safe-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(12px, var(--safe-bottom));
+}
+
+/* Hide scrollbars cleanly on horizontal pill strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Tabular numerals for timers, weights, and e1RM */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
