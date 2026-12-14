@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
+  Dumbbell,
   Flame,
+  Home,
   Pause,
   Play,
   Plus,
@@ -15,6 +18,7 @@ import type {
   AppState,
   GppLogEntry,
   GppPrescription,
+  WorkoutLocation,
 } from '../types';
 import { getGppForWeek, getPhaseForWeek } from '../data/program';
 import { formatClock } from '../utils/pacing';
@@ -25,11 +29,12 @@ import {
   unlockAudio,
 } from '../utils/audio';
 
-interface GppViewProps {
+export interface GppViewProps {
   state: AppState;
   onLogGpp: (entry: Omit<GppLogEntry, 'entryId' | 'completedAt' | 'synced'>) => void;
   onDeleteGpp: (entryId: string) => void;
   onUpdateActiveGppTimer?: (next: ActiveGppTimerState | null) => void;
+  onBack?: () => void;
 }
 
 function getHiitPhase(
@@ -86,12 +91,13 @@ function getHiitPhase(
 
 function resolvePrescription(
   prescriptionId: string,
-  week: number
+  week: number,
+  location: WorkoutLocation
 ): GppPrescription | null {
-  const exact = getGppForWeek(week).find((p) => p.id === prescriptionId);
+  const exact = getGppForWeek(week, location).find((p) => p.id === prescriptionId);
   if (exact) return exact;
   for (const probeWeek of [1, 4, 9, 11]) {
-    const found = getGppForWeek(probeWeek).find((p) => p.id === prescriptionId);
+    const found = getGppForWeek(probeWeek, location).find((p) => p.id === prescriptionId);
     if (found) return found;
   }
   return null;
@@ -102,10 +108,16 @@ export const GppView: React.FC<GppViewProps> = ({
   onLogGpp,
   onDeleteGpp,
   onUpdateActiveGppTimer,
+  onBack,
 }) => {
   const currentWeek = state.cursor.week;
   const currentPhase = getPhaseForWeek(currentWeek);
-  const prescriptions = useMemo(() => getGppForWeek(currentWeek), [currentWeek]);
+  const location: WorkoutLocation = state.location === 'home' ? 'home' : 'gym';
+
+  const prescriptions = useMemo(
+    () => getGppForWeek(currentWeek, location),
+    [currentWeek, location]
+  );
   const weekLogs = useMemo(
     () =>
       state.gppLogs
@@ -147,9 +159,9 @@ export const GppView: React.FC<GppViewProps> = ({
   const activePrescription = useMemo(
     () =>
       timerState
-        ? resolvePrescription(timerState.prescriptionId, timerState.week)
+        ? resolvePrescription(timerState.prescriptionId, timerState.week, location)
         : null,
-    [timerState?.prescriptionId, timerState?.week]
+    [timerState?.prescriptionId, timerState?.week, location]
   );
 
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -368,6 +380,7 @@ export const GppView: React.FC<GppViewProps> = ({
     onLogGpp({
       phase: getPhaseForWeek(logWeek),
       week: logWeek,
+      location,
       prescriptionId: activePrescription.id,
       category: activePrescription.category,
       title: activePrescription.title,
@@ -392,15 +405,43 @@ export const GppView: React.FC<GppViewProps> = ({
 
   return (
     <div className="max-w-lg mx-auto px-4 pt-3 pb-28 space-y-4">
+      {onBack && (
+        <button
+          type="button"
+          onClick={onBack}
+          className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-300 hover:text-white py-1 -ml-1 active:scale-95 transition"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Back to Today
+        </button>
+      )}
+
       <div>
-        <p className="text-[11px] font-bold uppercase tracking-widest text-rose-400">
-          Phase {currentPhase} · Week {currentWeek} · Non-Lifting Days
-        </p>
-        <h1 className="text-2xl font-extrabold text-white tracking-tight">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] font-bold uppercase tracking-widest text-rose-400">
+            Phase {currentPhase} · Week {currentWeek} · Off-Day Conditioning
+          </p>
+          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#171a21] border border-[#2a303d] text-[11px] font-semibold text-gray-300 shrink-0">
+            {location === 'home' ? (
+              <>
+                <Home className="w-3 h-3 text-sky-400" />
+                Home
+              </>
+            ) : (
+              <>
+                <Dumbbell className="w-3 h-3 text-rose-400" />
+                Gym
+              </>
+            )}
+          </span>
+        </div>
+        <h1 className="text-2xl font-extrabold text-white tracking-tight mt-0.5">
           Express GPP &amp; Timers
         </h1>
         <p className="text-xs text-gray-400 mt-1">
-          Sized to finish inside 30 min (20–25m LISS, 4m+16m HIIT, 6m AMRAPs per BBM’s time-crunch guide).
+          {location === 'home'
+            ? 'Home-friendly conditioning & accessories sized to finish inside 30 min.'
+            : 'Sized to finish inside 30 min (20–25m LISS, 4m+16m HIIT, 6m AMRAPs per BBM’s time-crunch guide).'}
         </p>
       </div>
 
@@ -590,12 +631,16 @@ export const GppView: React.FC<GppViewProps> = ({
               aria-label="Modality or exercise notes"
               value={timerState.notes}
               onChange={(e) => setTimerState({ ...timerState, notes: e.target.value })}
-              placeholder="Modality / exercise / pin weight (e.g. Bike, Lat Pulldown 90 lb)"
+              placeholder={
+                location === 'home'
+                  ? 'Modality / exercise (e.g. Outdoor walk, 1-Arm DB Row)'
+                  : 'Modality / exercise / pin weight (e.g. Bike, Lat Pulldown 90 lb)'
+              }
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
             />
 
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-gray-400">Effort RPE</span>
+              <span className="text-xs font-semibold text-gray-400">Effort (RPE)</span>
               <div className="flex gap-1">
                 {[6, 7, 8, 9, 10].map((v) => (
                   <button
@@ -712,6 +757,7 @@ export const GppView: React.FC<GppViewProps> = ({
                       onLogGpp({
                         phase: currentPhase,
                         week: currentWeek,
+                        location,
                         prescriptionId: p.id,
                         category: p.category,
                         title: p.title,
@@ -740,13 +786,25 @@ export const GppView: React.FC<GppViewProps> = ({
           </p>
           {weekLogs.map((log) => {
             const isConfirmingDelete = confirmDeleteId === log.entryId;
+            const logIsHome = log.location === 'home';
             return (
               <div
                 key={log.entryId}
                 className="px-4 py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] flex items-center justify-between gap-2"
               >
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-white truncate">{log.title}</p>
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm font-semibold text-white truncate">{log.title}</p>
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                        logIsHome
+                          ? 'bg-sky-500/15 text-sky-300'
+                          : 'bg-[#20242e] text-gray-300'
+                      }`}
+                    >
+                      {logIsHome ? 'Home' : 'Gym'}
+                    </span>
+                  </div>
                   <p className="text-xs text-gray-400 tnum">
                     {new Date(log.completedAt).toLocaleDateString(undefined, {
                       month: 'short',

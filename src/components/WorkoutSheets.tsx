@@ -8,8 +8,21 @@ import {
   ShieldCheck,
   ArrowRight,
   RotateCcw,
+  Info,
+  ArrowLeftRight,
+  AlertCircle,
+  Undo2,
+  SkipForward,
+  Home,
+  Building2,
+  Flag,
 } from 'lucide-react';
-import type { ExerciseDef, LoadType, MovementClass } from '../types';
+import type {
+  ExerciseDef,
+  LoadType,
+  MovementClass,
+  WorkoutLocation,
+} from '../types';
 import {
   getThreatLadder,
   LOAD_TYPE_LABELS,
@@ -64,11 +77,12 @@ const CUSTOM_LOAD_TYPES: LoadType[] = [
   'assisted',
 ];
 
-interface SwapSheetProps {
+export interface SwapSheetProps {
   open: boolean;
   movementClass: MovementClass;
   currentExerciseId: string;
   customExercises: ExerciseDef[];
+  location?: WorkoutLocation;
   onSelect: (exercise: ExerciseDef, scope: 'session' | 'phase') => void;
   onCreateCustom: (exercise: ExerciseDef, scope: 'session' | 'phase') => void;
   onClose: () => void;
@@ -79,6 +93,7 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
   movementClass,
   currentExerciseId,
   customExercises,
+  location,
   onSelect,
   onCreateCustom,
   onClose,
@@ -86,14 +101,16 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
   const [scope, setScope] = useState<'session' | 'phase'>('phase');
   const [showCustom, setShowCustom] = useState(false);
   const [customName, setCustomName] = useState('');
-  const [customLoadType, setCustomLoadType] = useState<LoadType>('stack');
+  const [customLoadType, setCustomLoadType] = useState<LoadType>(
+    location === 'home' ? 'db_per_hand' : 'stack'
+  );
   const titleId = useId();
 
   useModalSheet(open, onClose);
 
   if (!open) return null;
 
-  const ladder = getThreatLadder(movementClass, customExercises);
+  const ladder = getThreatLadder(movementClass, customExercises, location);
 
   const handleAddCustom = (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,6 +122,7 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
       movementClass,
       threatRank: ladder.length + 1,
       loadType: customLoadType,
+      homeCompatible: location === 'home' ? true : undefined,
       setupCues: [
         'Set seat/pads for a supported, low-back-neutral position.',
         'Move smoothly through a pain-tolerable range of motion.',
@@ -130,9 +148,16 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
       <div className="w-full max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom overflow-hidden">
         <div className="shrink-0 flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
           <div>
-            <p className="text-xs uppercase tracking-wider text-rose-400 font-semibold">
-              {MOVEMENT_CLASS_LABELS[movementClass]}
-            </p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-xs uppercase tracking-wider text-rose-400 font-semibold">
+                {MOVEMENT_CLASS_LABELS[movementClass]}
+              </p>
+              {location === 'home' && (
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                  Home Equipment
+                </span>
+              )}
+            </div>
             <h3 id={titleId} className="text-lg font-bold text-white">
               Swap Exercise
             </h3>
@@ -237,7 +262,11 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
                   type="text"
                   value={customName}
                   onChange={(e) => setCustomName(e.target.value)}
-                  placeholder="e.g. Converging Chest Press"
+                  placeholder={
+                    location === 'home'
+                      ? 'e.g. DB Floor Press'
+                      : 'e.g. Converging Chest Press'
+                  }
                   aria-label="Custom exercise name"
                   className="w-full px-3 py-2.5 rounded-xl bg-[#0f1115] border border-[#2a303d] text-base text-white placeholder:text-gray-500 focus:outline-none focus:border-rose-500"
                   autoFocus
@@ -287,7 +316,293 @@ export const SwapExerciseSheet: React.FC<SwapSheetProps> = ({
   );
 };
 
-interface CuesSheetProps {
+export interface WorkoutOptionsSheetProps {
+  open: boolean;
+  exerciseName: string | null;
+  painFlag: boolean;
+  canUndoPrevious: boolean;
+  previousStepLabel?: string | null;
+  canSkipExercise: boolean;
+  canSwitchLocation: boolean;
+  currentLocation: WorkoutLocation;
+  onShowCues: () => void;
+  onOpenSwap: () => void;
+  onTogglePainFlag: () => void;
+  onPreviousStep: () => void;
+  onSkipExercise: () => void;
+  onSwitchLocation?: () => void;
+  onFinishEarly: () => void;
+  onClose: () => void;
+}
+
+export const WorkoutOptionsSheet: React.FC<WorkoutOptionsSheetProps> = ({
+  open,
+  exerciseName,
+  painFlag,
+  canUndoPrevious,
+  previousStepLabel,
+  canSkipExercise,
+  canSwitchLocation,
+  currentLocation,
+  onShowCues,
+  onOpenSwap,
+  onTogglePainFlag,
+  onPreviousStep,
+  onSkipExercise,
+  onSwitchLocation,
+  onFinishEarly,
+  onClose,
+}) => {
+  const titleId = useId();
+  useModalSheet(open, onClose);
+
+  if (!open) return null;
+
+  const targetLocLabel = currentLocation === 'home' ? 'Gym' : 'Home';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-lg max-h-[90dvh] flex flex-col rounded-t-3xl bg-[#171a21] border-t border-[#2a303d] safe-bottom overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 pt-4 pb-3 border-b border-[#2a303d]">
+          <div className="min-w-0 pr-3">
+            <p className="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">
+              Workout Options
+            </p>
+            <h3 id={titleId} className="text-base font-bold text-white truncate">
+              {exerciseName ?? 'Current Session'}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-full bg-[#20242e] text-gray-300 active:scale-95 shrink-0"
+            aria-label="Close"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="overflow-y-auto flex-1 min-h-0 px-4 py-3 space-y-2">
+          {exerciseName && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onShowCues();
+                }}
+                className="w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d] text-left active:scale-[0.99] transition"
+              >
+                <span className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-300 flex items-center justify-center shrink-0">
+                  <Info className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white">
+                    How to Do This (Setup Cues)
+                  </p>
+                  <p className="text-xs text-gray-400">
+                    Offline low-back-safe cues &amp; demo search
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSwap();
+                }}
+                className="w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d] text-left active:scale-[0.99] transition"
+              >
+                <span className="w-9 h-9 rounded-xl bg-rose-500/15 text-rose-300 flex items-center justify-center shrink-0">
+                  <ArrowLeftRight className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white">Swap Exercise</p>
+                  <p className="text-xs text-gray-400">
+                    {currentLocation === 'home'
+                      ? 'Pick another home-friendly option'
+                      : 'Step up or down the back-threat ladder'}
+                  </p>
+                </div>
+              </button>
+
+              <div
+                className={`rounded-2xl border transition overflow-hidden ${
+                  painFlag
+                    ? 'bg-amber-500/12 border-amber-500/45'
+                    : 'bg-[#20242e] border-[#2a303d]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={onTogglePainFlag}
+                  aria-pressed={painFlag}
+                  className="w-full flex items-center justify-between gap-3 px-4 py-3.5 text-left active:scale-[0.99] transition"
+                >
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <span
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                        painFlag
+                          ? 'bg-amber-500 text-black'
+                          : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      <AlertCircle className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white">
+                        Back Feels Irritated
+                      </p>
+                      <p className="text-xs text-gray-400">
+                        {painFlag
+                          ? 'Flagged for this movement — tap to clear'
+                          : 'Flag irritation & step down if needed'}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                      painFlag
+                        ? 'bg-amber-500 text-black'
+                        : 'bg-[#171a21] text-gray-400 border border-[#2f3646]'
+                    }`}
+                  >
+                    {painFlag ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+                {painFlag && (
+                  <div className="px-4 pb-3.5 pt-1 flex items-center justify-between gap-3 border-t border-amber-500/20">
+                    <p className="text-xs text-amber-200 leading-snug">
+                      Try stepping down 1 notch or reducing weight.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenSwap();
+                      }}
+                      className="shrink-0 px-3 py-1.5 rounded-xl bg-amber-500 text-black text-xs font-bold active:scale-95"
+                    >
+                      Swap Now
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          <button
+            type="button"
+            disabled={!canUndoPrevious}
+            onClick={() => {
+              onClose();
+              onPreviousStep();
+            }}
+            className={`w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl border text-left transition ${
+              canUndoPrevious
+                ? 'bg-[#20242e] border-[#2a303d] active:scale-[0.99]'
+                : 'bg-[#171a21] border-[#222733] opacity-50 cursor-not-allowed'
+            }`}
+          >
+            <span className="w-9 h-9 rounded-xl bg-[#171a21] border border-[#2f3646] text-gray-300 flex items-center justify-center shrink-0">
+              <Undo2 className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white">Previous Step</p>
+              <p className="text-xs text-gray-400 truncate">
+                {canUndoPrevious
+                  ? previousStepLabel
+                    ? `Redo ${previousStepLabel}`
+                    : 'Undo & redo last completed step'
+                  : 'No completed step to undo yet'}
+              </p>
+            </div>
+          </button>
+
+          {canSkipExercise && exerciseName && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onSkipExercise();
+              }}
+              className="w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl bg-[#20242e] border border-[#2a303d] text-left active:scale-[0.99] transition"
+            >
+              <span className="w-9 h-9 rounded-xl bg-[#171a21] border border-[#2f3646] text-gray-300 flex items-center justify-center shrink-0">
+                <SkipForward className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white">Skip This Exercise</p>
+                <p className="text-xs text-gray-400">
+                  Skip remaining sets of {exerciseName}
+                </p>
+              </div>
+            </button>
+          )}
+
+          {canSwitchLocation && onSwitchLocation && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onSwitchLocation();
+              }}
+              className="w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl bg-[#20242e] border border-emerald-500/35 text-left active:scale-[0.99] transition"
+            >
+              <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-300 flex items-center justify-center shrink-0">
+                {currentLocation === 'home' ? (
+                  <Building2 className="w-4 h-4" />
+                ) : (
+                  <Home className="w-4 h-4" />
+                )}
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white">
+                  Switch to {targetLocLabel}
+                </p>
+                <p className="text-xs text-gray-400">
+                  Reload today&apos;s workout for {targetLocLabel.toLowerCase()} equipment
+                </p>
+              </div>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onFinishEarly();
+            }}
+            className="w-full flex items-center gap-3.5 px-4 py-3.5 rounded-2xl bg-rose-500/10 border border-rose-500/35 text-left active:scale-[0.99] transition"
+          >
+            <span className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-300 flex items-center justify-center shrink-0">
+              <Flag className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-rose-200">
+                Finish Workout Early
+              </p>
+              <p className="text-xs text-rose-200/70">
+                Go to 5-second pain &amp; effort check-in
+              </p>
+            </div>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export interface CuesSheetProps {
   exercise: ExerciseDef | null;
   onClose: () => void;
 }
@@ -376,7 +691,7 @@ export const FormCuesSheet: React.FC<CuesSheetProps> = ({ exercise, onClose }) =
   );
 };
 
-interface RpeGuideSheetProps {
+export interface RpeGuideSheetProps {
   open: boolean;
   onClose: () => void;
 }
@@ -440,13 +755,14 @@ export const RpeGuideSheet: React.FC<RpeGuideSheetProps> = ({ open, onClose }) =
   );
 };
 
-interface FinishSessionSheetProps {
+export interface FinishSessionSheetProps {
   open: boolean;
   defaultDurationMin: number;
   week: number;
   day: number;
   setsCompleted: number;
   showPhase1Gate: boolean;
+  location?: WorkoutLocation;
   onSave: (payload: {
     durationMin: number;
     sessionRpe: number;
@@ -465,6 +781,7 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
   day,
   setsCompleted,
   showPhase1Gate,
+  location,
   onSave,
   onClose,
 }) => {
@@ -514,8 +831,9 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
                 setsCompleted === 0 ? 'text-amber-400' : 'text-emerald-400'
               }`}
             >
-              Week {week} · Day {day} · {setsCompleted}{' '}
-              {setsCompleted === 1 ? 'set' : 'sets'} logged
+              Week {week} · Day {day}
+              {location ? ` · ${location === 'home' ? 'Home' : 'Gym'}` : ''} ·{' '}
+              {setsCompleted} {setsCompleted === 1 ? 'set' : 'sets'} logged
             </p>
             <h3 id={titleId} className="text-lg font-bold text-white">
               Finish &amp; Check-In
@@ -547,7 +865,7 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
               <p className="text-xs font-semibold text-gray-400">Session Time</p>
               <p className="text-xl font-bold text-white tnum">{durationMin} min</p>
               <p className="text-[11px] text-gray-400 tnum">
-                Session AU: <span className="text-rose-300 font-semibold">{sessionAu}</span>
+                Session Load: <span className="text-rose-300 font-semibold">{sessionAu}</span>
               </p>
             </div>
             <div className="flex items-center gap-1.5">
@@ -568,9 +886,11 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
           <div>
             <div className="flex items-center justify-between mb-2">
               <p className="text-xs font-bold uppercase tracking-wider text-gray-300">
-                Session RPE (Overall Difficulty)
+                Overall Difficulty (1–10)
               </p>
-              <span className="text-xs font-bold text-rose-400 tnum">sRPE {sessionRpe}</span>
+              <span className="text-xs font-bold text-rose-400 tnum">
+                Difficulty {sessionRpe}/10
+              </span>
             </div>
             <div className="grid grid-cols-5 gap-1.5">
               {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
@@ -638,7 +958,7 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
           {/* BBM Rule 1: Function Check */}
           <div>
             <p className="text-xs font-bold uppercase tracking-wider text-gray-300 mb-2">
-              BBM Rule #1 · Everyday Function
+              Moving Normally? (BBM Rule #1)
             </p>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -651,7 +971,7 @@ export const FinishSessionSheet: React.FC<FinishSessionSheetProps> = ({
                 }`}
               >
                 <ShieldCheck className="w-4 h-4" />
-                Function OK
+                Yes · Moving Fine
               </button>
               <button
                 type="button"

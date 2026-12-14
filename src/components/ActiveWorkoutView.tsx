@@ -1,35 +1,37 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  ArrowLeftRight,
+  AlertCircle,
+  ArrowRight,
   Check,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Flame,
-  HelpCircle,
+  Footprints,
   Info,
-  Plus,
+  MoreHorizontal,
   Scissors,
   Sparkles,
-  Timer,
-  AlertCircle,
+  Undo2,
   X,
 } from 'lucide-react';
 import type {
   ActiveWorkoutDraft,
   AppSettings,
   CompletedSession,
+  EffortRating,
   ExerciseDef,
+  GuidedStep,
   LoadType,
   LoggedSet,
+  WarmupSetLog,
   WorkoutExerciseLog,
+  WorkoutLocation,
 } from '../types';
-import { getDayPrescription } from '../data/program';
-import { getExerciseById, LOAD_TYPE_LABELS } from '../data/exercises';
+import { getExerciseById } from '../data/exercises';
 import {
   autoregulateRemainingSets,
   calculateE1RM,
+  describeEffortPlainEnglish,
+  effortToRpe,
   formatRpe,
   generateMachineWarmups,
   hasOvershotTopRpe,
@@ -41,69 +43,240 @@ import {
   formatClock,
 } from '../utils/pacing';
 import {
+  buildGuidedStepQueue,
+  findFirstIncompleteStepIndex,
   getLastUsedWeightForExercise,
   getLatestE1rmForExercise,
+  isGuidedStepCompleted,
   shouldPromptPhase1Gate,
 } from '../utils/workoutFactory';
 import { playFinishChime, playRestDoneChime, unlockAudio } from '../utils/audio';
 import {
   FinishSessionSheet,
   FormCuesSheet,
-  RpeGuideSheet,
   SwapExerciseSheet,
+  WorkoutOptionsSheet,
 } from './WorkoutSheets';
 
-const RPE_CHOICES = [4, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10];
 const STALE_CHIME_THRESHOLD_MS = 10_000;
 
-function hasActiveRemainingSets(
-  exercises: WorkoutExerciseLog[],
-  completedIsBonus: boolean,
-  bonusExpanded: boolean
-): boolean {
-  const coreRemaining = exercises
-    .filter((ex) => !ex.isBonus)
-    .some((ex) => ex.sets.some((s) => !s.completed && !s.skipped));
-  if (coreRemaining) return true;
-  if (completedIsBonus || bonusExpanded) {
-    return exercises
-      .filter((ex) => ex.isBonus)
-      .some((ex) => ex.sets.some((s) => !s.completed && !s.skipped));
-  }
-  return false;
-}
-
-function formatWeightPillLabel(weight: number | null, loadType: LoadType): string {
-  if (loadType === 'bw' || loadType === 'bw_plus') {
-    return weight !== null && weight > 0 ? `${weight} lb` : 'BW';
-  }
-  if (weight !== null) {
-    return `${weight} lb`;
-  }
-  return loadType === 'assisted' ? 'Set pin' : 'Set lb';
-}
-
-function getWarmupStripHeading(loadType: LoadType): string {
+function getWeightWhisper(loadType: LoadType): string {
   switch (loadType) {
-    case 'assisted':
-      return 'Express Assisted Warm-Up (30s rest · more pin = easier)';
+    case 'plates_added':
+      return 'Plates added only';
     case 'db_per_hand':
-      return 'Express DB Warm-Up (30s rest · excluded from e1RM)';
+      return 'Weight of 1 dumbbell';
+    case 'stack':
+      return 'Machine pin weight';
     case 'bw_plus':
-      return 'Express BW+ Warm-Up (30s rest · excluded from e1RM)';
-    default:
-      return 'Express Pin/Sled Warm-Up (30s rest · excluded from e1RM)';
+      return '0 = bodyweight only';
+    case 'assisted':
+      return 'Assist Pin · Pin weight (lower = stronger)';
+    case 'bw':
+      return 'No extra weight needed';
   }
 }
 
-interface ActiveWorkoutViewProps {
+function getWeightUnitSuffix(loadType: LoadType): string {
+  switch (loadType) {
+    case 'db_per_hand':
+      return 'lb/ea';
+    case 'assisted':
+      return 'lb pin';
+    default:
+      return 'lb';
+  }
+}
+
+function formatWeightButtonDisplay(weight: number | null, loadType: LoadType): {
+  text: string;
+  isUnset: boolean;
+} {
+  if (loadType === 'bw') {
+    return { text: 'Bodyweight', isUnset: false };
+  }
+  if (loadType === 'bw_plus') {
+    if (weight === null || !Number.isFinite(weight) || weight === 0) {
+      return { text: '0 lb (BW)', isUnset: false };
+    }
+    return { text: `${weight} lb`, isUnset: false };
+  }
+  if (weight !== null && Number.isFinite(weight)) {
+    return { text: `${weight} lb`, isUnset: false };
+  }
+  return {
+    text: loadType === 'assisted' ? 'Set pin' : 'Set lb',
+    isUnset: true,
+  };
+}
+
+function formatWarmupTarget(
+  wu: WarmupSetLog,
+  loadType: LoadType
+): { headline: string; note: string } {
+  const repsPart = `${wu.reps} reps`;
+
+  if (loadType === 'assisted') {
+    if (wu.weight !== null && Number.isFinite(wu.weight) && wu.weight > 0) {
+      return {
+        headline: `${repsPart} · ${wu.weight} lb pin`,
+        note: 'Assist Pin · More counterweight = easier feeler',
+      };
+    }
+    return {
+      headline: `${repsPart} · More Assist`,
+      note: 'Add +15–20 lb to assist pin for a light feeler',
+    };
+  }
+
+  if (loadType === 'bw_plus') {
+    if (wu.weight !== null && Number.isFinite(wu.weight) && wu.weight > 0) {
+      return {
+        headline: `${repsPart} · +${wu.weight} lb`,
+        note: 'Light added plate ramp before working sets',
+      };
+    }
+    return {
+      headline: `${repsPart} · Bodyweight`,
+      note: 'Smooth active range of motion · No added weight',
+    };
+  }
+
+  if (wu.weight !== null && Number.isFinite(wu.weight) && wu.weight > 0) {
+    return {
+      headline: `${repsPart} · ${wu.weight} lb`,
+      note: `${getWeightWhisper(loadType)} · Light feeler`,
+    };
+  }
+
+  const isModerate = /75%|moderate/i.test(wu.label);
+  return {
+    headline: `${repsPart} · ${isModerate ? 'Moderate' : 'Light'}`,
+    note: isModerate
+      ? `${getWeightWhisper(loadType)} · ~75% feeler`
+      : `${getWeightWhisper(loadType)} · ~50% feeler`,
+  };
+}
+
+function getSetOrdinalInfo(
+  ex: WorkoutExerciseLog,
+  setIndex: number
+): { current: number; total: number } {
+  let total = 0;
+  let current = 1;
+  for (let i = 0; i < ex.sets.length; i++) {
+    if (ex.sets[i].skipped) continue;
+    total += 1;
+    if (i === setIndex) {
+      current = total;
+    }
+  }
+  return { current, total: Math.max(1, total) };
+}
+
+function formatStepShortLabel(
+  step: GuidedStep,
+  exercises: WorkoutExerciseLog[]
+): string {
+  const ex = exercises[step.exerciseIndex];
+  if (!ex) return 'Step';
+  if (step.kind === 'warmup') {
+    return ex.warmups.length > 1 && step.warmupIndex !== undefined
+      ? `Warm-Up ${step.warmupIndex + 1} · ${ex.exerciseName}`
+      : `Warm-Up · ${ex.exerciseName}`;
+  }
+  if (step.isSupersetRound && step.supersetRoundNum && step.supersetRoundsTotal) {
+    return `Round ${step.supersetRoundNum}/${step.supersetRoundsTotal} · ${ex.exerciseName}`;
+  }
+  const ord =
+    step.setIndex !== undefined
+      ? getSetOrdinalInfo(ex, step.setIndex)
+      : { current: 1, total: 1 };
+  return `Set ${ord.current} · ${ex.exerciseName}`;
+}
+
+function formatUpNextPreview(
+  step: GuidedStep,
+  exercises: WorkoutExerciseLog[]
+): { badge: string; targetLine: string } {
+  const ex = exercises[step.exerciseIndex];
+  if (!ex) {
+    return { badge: 'Next Step', targetLine: '' };
+  }
+
+  if (step.kind === 'warmup') {
+    const wu =
+      step.warmupIndex !== undefined ? ex.warmups[step.warmupIndex] : undefined;
+    const badge =
+      ex.warmups.length > 1 && step.warmupIndex !== undefined
+        ? `Warm-Up ${step.warmupIndex + 1} of ${ex.warmups.length}`
+        : 'Warm-Up';
+    if (!wu) return { badge, targetLine: 'Light feeler' };
+    const formatted = formatWarmupTarget(wu, ex.loadType);
+    return {
+      badge: step.isBonus ? `Bonus · ${badge}` : badge,
+      targetLine: formatted.headline,
+    };
+  }
+
+  const set = step.setIndex !== undefined ? ex.sets[step.setIndex] : undefined;
+  const ord =
+    step.setIndex !== undefined
+      ? getSetOrdinalInfo(ex, step.setIndex)
+      : { current: 1, total: 1 };
+  const baseBadge =
+    step.isSupersetRound && step.supersetRoundNum && step.supersetRoundsTotal
+      ? `Floor Round ${step.supersetRoundNum} of ${step.supersetRoundsTotal}`
+      : `Set ${ord.current} of ${ord.total}`;
+  const badge = step.isBonus ? `Bonus · ${baseBadge}` : baseBadge;
+
+  if (!set) return { badge, targetLine: '' };
+
+  let weightPart: string;
+  if (ex.loadType === 'bw') {
+    weightPart = 'Bodyweight';
+  } else if (ex.loadType === 'bw_plus') {
+    weightPart =
+      set.weight !== null && Number.isFinite(set.weight) && set.weight > 0
+        ? `+${set.weight} lb`
+        : 'Bodyweight';
+  } else if (ex.loadType === 'assisted') {
+    weightPart =
+      set.weight !== null && Number.isFinite(set.weight)
+        ? `${set.weight} lb pin`
+        : 'Pick assist pin';
+  } else if (ex.loadType === 'db_per_hand') {
+    weightPart =
+      set.weight !== null && Number.isFinite(set.weight)
+        ? `${set.weight} lb/hand`
+        : 'Pick dumbbell';
+  } else {
+    weightPart =
+      set.weight !== null && Number.isFinite(set.weight)
+        ? `${set.weight} lb`
+        : 'Pick weight';
+  }
+
+  return {
+    badge,
+    targetLine: `${set.reps} reps · ${weightPart}`,
+  };
+}
+
+export interface ActiveWorkoutViewProps {
   draft: ActiveWorkoutDraft;
   cursorWeek?: number;
   sessions: CompletedSession[];
   settings: AppSettings;
   onUpdateDraft: (next: ActiveWorkoutDraft) => void;
-  onSaveOverride: (phase: number, slotId: string, exerciseId: string) => void;
+  onSaveOverride: (
+    phase: number,
+    slotId: string,
+    exerciseId: string,
+    location?: WorkoutLocation
+  ) => void;
   onAddCustomExercise: (ex: ExerciseDef) => void;
+  onSwitchLocation?: (nextLoc: WorkoutLocation) => void;
   onFinishSession: (payload: {
     durationMin: number;
     sessionRpe: number;
@@ -123,38 +296,57 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
   onUpdateDraft,
   onSaveOverride,
   onAddCustomExercise,
+  onSwitchLocation,
   onFinishSession,
   onExit,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [editingSetKey, setEditingSetKey] = useState<string | null>(null);
-  const [weightDraft, setWeightDraft] = useState<string>('');
+  const [showDirectWeight, setShowDirectWeight] = useState(false);
+  const [weightDraft, setWeightDraft] = useState('');
+  const [showRepsAdjust, setShowRepsAdjust] = useState(false);
+  const [showOptions, setShowOptions] = useState(false);
   const [swapExIdx, setSwapExIdx] = useState<number | null>(null);
   const [cuesExercise, setCuesExercise] = useState<ExerciseDef | null>(null);
-  const [showRpeGuide, setShowRpeGuide] = useState(false);
   const [showFinish, setShowFinish] = useState(false);
+  const [lastLoggedExIdx, setLastLoggedExIdx] = useState<number | null>(null);
+
+  const location: WorkoutLocation = draft.location ?? 'gym';
 
   // Rest timer persisted on ActiveWorkoutDraft so exiting & resuming preserves it
   const restEndMs = draft.restEndMs ?? null;
   const restTotalSec = draft.restTotalSec ?? 75;
   const restLabel = draft.restLabel ?? 'Rest';
 
-  // Track which restEndMs timestamp already alerted (pre-suppress if resumed >10s stale)
+  // Track which restEndMs already alerted or auto-cleared
   const lastAlertedRestEndMsRef = useRef<number | null>(
     draft.restEndMs && Date.now() - draft.restEndMs > STALE_CHIME_THRESHOLD_MS
       ? draft.restEndMs
       : null
   );
+  const autoClearedRestEndMsRef = useRef<number | null>(null);
   const budgetAlertedRef = useRef<boolean>(Boolean(draft.budgetAlerted));
+  const autoOpenedFinishRef = useRef<boolean>(false);
+
+  // Reset session-scoped refs & UI state whenever a different workout session loads (e.g. Switch Home/Gym)
+  useEffect(() => {
+    lastAlertedRestEndMsRef.current =
+      draft.restEndMs && Date.now() - draft.restEndMs > STALE_CHIME_THRESHOLD_MS
+        ? draft.restEndMs
+        : null;
+    autoClearedRestEndMsRef.current = null;
+    autoOpenedFinishRef.current = false;
+    setLastLoggedExIdx(null);
+    setShowDirectWeight(false);
+    setShowRepsAdjust(false);
+    setSwapExIdx(null);
+    setCuesExercise(null);
+    setShowFinish(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.sessionId]);
 
   useEffect(() => {
     budgetAlertedRef.current = Boolean(draft.budgetAlerted);
   }, [draft.sessionId, draft.budgetAlerted]);
-
-  const prescription = useMemo(
-    () => getDayPrescription(draft.week, draft.day),
-    [draft.week, draft.day]
-  );
 
   // Tick every 500ms while workout view is active
   useEffect(() => {
@@ -174,20 +366,117 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     [pacing.suggestTrimSet, draft.exercises]
   );
 
-  // Play chime when rest timer finishes (suppress if expired >10s ago while backgrounded)
-  const restRemainingSec = restEndMs ? Math.max(0, Math.ceil((restEndMs - nowMs) / 1000)) : 0;
-  useEffect(() => {
-    if (!restEndMs) return;
-    if (restRemainingSec === 0 && lastAlertedRestEndMsRef.current !== restEndMs) {
-      lastAlertedRestEndMsRef.current = restEndMs;
-      if (Date.now() - restEndMs <= STALE_CHIME_THRESHOLD_MS) {
-        playRestDoneChime(settings.soundEnabled);
+  const bonusExercises = useMemo(
+    () => draft.exercises.filter((ex) => ex.isBonus),
+    [draft.exercises]
+  );
+
+  const hasAnyBonusProgress = useMemo(
+    () =>
+      bonusExercises.some(
+        (ex) =>
+          ex.warmups.some((w) => w.completed) || ex.sets.some((s) => s.completed)
+      ),
+    [bonusExercises]
+  );
+
+  const hasPendingBonus = useMemo(
+    () =>
+      bonusExercises.some((ex) =>
+        ex.sets.some((s) => !s.completed && !s.skipped)
+      ),
+    [bonusExercises]
+  );
+
+  const includeBonus = Boolean(draft.bonusAccepted || hasAnyBonusProgress);
+
+  const steps = useMemo(
+    () => buildGuidedStepQueue(draft.exercises, includeBonus),
+    [draft.exercises, includeBonus]
+  );
+
+  const firstIncompleteIdx = useMemo(
+    () => findFirstIncompleteStepIndex(steps, draft.exercises),
+    [steps, draft.exercises]
+  );
+
+  const activeStep: GuidedStep | null =
+    firstIncompleteIdx >= 0 ? steps[firstIncompleteIdx] : null;
+
+  const completedStepsCount = useMemo(
+    () =>
+      steps.reduce(
+        (count, step) =>
+          count + (isGuidedStepCompleted(step, draft.exercises) ? 1 : 0),
+        0
+      ),
+    [steps, draft.exercises]
+  );
+
+  const lastCompletedStep: GuidedStep | null = useMemo(() => {
+    const startIdx =
+      (firstIncompleteIdx === -1 ? steps.length : firstIncompleteIdx) - 1;
+    for (let i = startIdx; i >= 0; i--) {
+      if (isGuidedStepCompleted(steps[i], draft.exercises)) {
+        return steps[i];
       }
     }
-  }, [restEndMs, restRemainingSec, settings.soundEnabled]);
+    return null;
+  }, [steps, firstIncompleteIdx, draft.exercises]);
 
-  // Play subtle chime once when 30:00 budget is reached (persisted on draft so exit/resume doesn't re-chime)
+  const totalCompletedSets = useMemo(
+    () =>
+      draft.exercises.reduce(
+        (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
+        0
+      ),
+    [draft.exercises]
+  );
+
+  const restRemainingSec = restEndMs
+    ? Math.max(0, Math.ceil((restEndMs - nowMs) / 1000))
+    : 0;
+
+  const showRestScreen = Boolean(restEndMs) && activeStep !== null;
+  const showBonusGate =
+    !showRestScreen &&
+    activeStep === null &&
+    !includeBonus &&
+    hasPendingBonus &&
+    pacing.remainingSec >= 240;
+  const showAllDone = !showRestScreen && activeStep === null && !showBonusGate;
+
+  // Reset inline controls whenever the active step changes
+  const activeStepId = activeStep?.stepId ?? null;
   useEffect(() => {
+    setShowDirectWeight(false);
+    setShowRepsAdjust(false);
+  }, [activeStepId]);
+
+  // Atomic timer side-effects: rest auto-advance + 30:00 budget chime (persisted on draft)
+  useEffect(() => {
+    let patch: Partial<ActiveWorkoutDraft> | null = null;
+
+    if (restEndMs) {
+      if (activeStep === null) {
+        if (autoClearedRestEndMsRef.current !== restEndMs) {
+          autoClearedRestEndMsRef.current = restEndMs;
+          patch = { restEndMs: null };
+        }
+      } else if (restRemainingSec === 0) {
+        if (lastAlertedRestEndMsRef.current !== restEndMs) {
+          lastAlertedRestEndMsRef.current = restEndMs;
+          if (Date.now() - restEndMs <= STALE_CHIME_THRESHOLD_MS) {
+            playRestDoneChime(settings.soundEnabled);
+          }
+        }
+        if (autoClearedRestEndMsRef.current !== restEndMs) {
+          autoClearedRestEndMsRef.current = restEndMs;
+          patch = { restEndMs: null };
+        }
+      }
+    }
+
     if (
       draft.startedAt &&
       pacing.overtimeSec > 0 &&
@@ -198,9 +487,33 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       if (pacing.overtimeSec <= 10) {
         playFinishChime(settings.soundEnabled);
       }
-      onUpdateDraft({ ...draft, budgetAlerted: true });
+      patch = { ...(patch ?? {}), budgetAlerted: true };
     }
-  }, [draft, pacing.overtimeSec, settings.soundEnabled, onUpdateDraft]);
+
+    if (patch) {
+      onUpdateDraft({ ...draft, ...patch });
+    }
+  }, [
+    restEndMs,
+    restRemainingSec,
+    activeStep,
+    draft,
+    pacing.overtimeSec,
+    settings.soundEnabled,
+    onUpdateDraft,
+  ]);
+
+  // Auto-open 5-second Check-In when all queued steps finish (and not on Bonus Gate)
+  useEffect(() => {
+    if (showAllDone) {
+      if (!autoOpenedFinishRef.current) {
+        autoOpenedFinishRef.current = true;
+        setShowFinish(true);
+      }
+    } else {
+      autoOpenedFinishRef.current = false;
+    }
+  }, [showAllDone]);
 
   const ensureClockStarted = (
     base: ActiveWorkoutDraft,
@@ -228,6 +541,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
   };
 
   const dismissRest = () => {
+    unlockAudio();
     onUpdateDraft({
       ...draft,
       restEndMs: null,
@@ -262,73 +576,74 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     });
   };
 
-  const toggleEditingSet = (exIdx: number, setIdx: number) => {
-    const setKey = `${exIdx}-${setIdx}`;
-    if (editingSetKey === setKey) {
-      setEditingSetKey(null);
-      return;
-    }
-    const currentWeight = draft.exercises[exIdx]?.sets[setIdx]?.weight;
-    setWeightDraft(
-      currentWeight !== null &&
-        currentWeight !== undefined &&
-        Number.isFinite(currentWeight)
-        ? String(currentWeight)
-        : ''
-    );
-    setEditingSetKey(setKey);
-  };
-
-  const handleToggleWarmup = (exIdx: number, wuIdx: number) => {
+  const handleCompleteWarmup = (
+    exIdx: number,
+    wuIdx: number,
+    skipRest: boolean
+  ) => {
     const now = Date.now();
-    const started = ensureClockStarted(draft, now);
-    const targetEx = started.exercises[exIdx];
-    const nextExercises = started.exercises.map((ex, i) => {
+    const base = skipRest ? draft : ensureClockStarted(draft, now);
+    const nextExercises = base.exercises.map((ex, i) => {
       if (i !== exIdx) return ex;
       const nextWarmups = ex.warmups.map((w, j) =>
-        j === wuIdx ? { ...w, completed: !w.completed } : w
+        j === wuIdx ? { ...w, completed: true } : w
       );
       return { ...ex, warmups: nextWarmups };
     });
 
-    const justCompleted = !draft.exercises[exIdx].warmups[wuIdx].completed;
-    let nextDraft: ActiveWorkoutDraft = { ...started, exercises: nextExercises };
-    if (
-      justCompleted &&
-      hasActiveRemainingSets(nextExercises, targetEx.isBonus, nextDraft.bonusExpanded)
-    ) {
+    const nextQueue = buildGuidedStepQueue(nextExercises, includeBonus);
+    const hasNextStep =
+      findFirstIncompleteStepIndex(nextQueue, nextExercises) !== -1;
+
+    let nextDraft: ActiveWorkoutDraft = { ...base, exercises: nextExercises };
+    if (!skipRest && hasNextStep) {
       nextDraft = withRestStarted(nextDraft, 30, 'Warm-Up Rest', now);
+    } else if (nextDraft.restEndMs) {
+      nextDraft = { ...nextDraft, restEndMs: null };
     }
+    setLastLoggedExIdx(null);
     onUpdateDraft(nextDraft);
   };
 
-  const handleToggleSetComplete = (exIdx: number, setIdx: number) => {
+  const handleLogWorkingSet = (
+    exIdx: number,
+    setIdx: number,
+    rating: EffortRating
+  ) => {
     const now = Date.now();
     const started = ensureClockStarted(draft, now);
     const ex = started.exercises[exIdx];
-    const targetSet = ex.sets[setIdx];
-    const nowCompleted = !targetSet.completed;
+    const targetSet = ex?.sets[setIdx];
+    if (!ex || !targetSet) return;
+
+    const loggedRpe = effortToRpe(targetSet.targetRpe, rating);
+    const resolvedWeight =
+      targetSet.weight ??
+      (ex.loadType === 'bw' || ex.loadType === 'bw_plus' ? 0 : null);
 
     let updatedSets: LoggedSet[] = ex.sets.map((s, j) => {
       if (j !== setIdx) return s;
-      const w =
-        s.weight ?? (ex.loadType === 'bw' || ex.loadType === 'bw_plus' ? 0 : null);
       return {
         ...s,
-        weight: w,
-        completed: nowCompleted,
+        weight: resolvedWeight,
+        rpe: loggedRpe,
+        completed: true,
         skipped: false,
-        e1rm: nowCompleted ? calculateE1RM(w, s.reps, s.rpe, ex.loadType) : null,
+        e1rm: calculateE1RM(resolvedWeight, s.reps, loggedRpe, ex.loadType),
       };
     });
 
-    if (nowCompleted) {
-      const auto = autoregulateRemainingSets(updatedSets, setIdx, ex.loadType);
-      updatedSets = auto.sets;
-    }
+    const auto = autoregulateRemainingSets(updatedSets, setIdx, ex.loadType);
+    updatedSets = auto.sets;
 
     const nextExercises = started.exercises.map((item, i) =>
       i === exIdx ? { ...item, sets: updatedSets } : item
+    );
+
+    const nextQueue = buildGuidedStepQueue(nextExercises, includeBonus);
+    const nextIncompleteIdx = findFirstIncompleteStepIndex(
+      nextQueue,
+      nextExercises
     );
 
     let nextDraft: ActiveWorkoutDraft = {
@@ -336,33 +651,32 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       exercises: nextExercises,
     };
 
-    if (nowCompleted) {
-      const hasRemaining = hasActiveRemainingSets(
+    if (nextIncompleteIdx !== -1) {
+      const nextStep = nextQueue[nextIncompleteIdx];
+      const nextPacing = computeLivePacing(
         nextExercises,
-        ex.isBonus,
-        nextDraft.bonusExpanded
+        draft.phase,
+        nextDraft.startedAt,
+        now
       );
-      if (hasRemaining) {
-        const nextPacing = computeLivePacing(
-          nextExercises,
-          draft.phase,
-          nextDraft.startedAt,
-          now
-        );
-        const restSec = ex.isSupersetPair ? 35 : nextPacing.recommendedRestSec;
-        const label = ex.isSupersetPair
-          ? 'Superset Switch'
-          : nextPacing.restTrimmed
-          ? 'Rest (Auto-Tightened)'
-          : 'Rest';
-        nextDraft = withRestStarted(nextDraft, restSec, label, now);
-      } else if (nextDraft.restEndMs) {
-        nextDraft = { ...nextDraft, restEndMs: null };
-      }
+      const isSupersetSwitch = Boolean(
+        ex.isSupersetPair && !nextStep.stationSwitchBefore
+      );
+      const restSec = isSupersetSwitch ? 35 : nextPacing.recommendedRestSec;
+      const label = isSupersetSwitch
+        ? 'Superset Switch'
+        : nextPacing.restTrimmed
+        ? 'Rest (Auto-Tightened)'
+        : 'Rest';
+      nextDraft = withRestStarted(nextDraft, restSec, label, now);
+    } else if (nextDraft.restEndMs) {
+      nextDraft = { ...nextDraft, restEndMs: null };
     }
 
+    setLastLoggedExIdx(exIdx);
+    setShowDirectWeight(false);
+    setShowRepsAdjust(false);
     onUpdateDraft(nextDraft);
-    setEditingSetKey(null);
   };
 
   const handleEditSetField = (
@@ -389,7 +703,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
         }
         return merged;
       });
-      if (nextSets[setIdx].completed) {
+      if (nextSets[setIdx]?.completed) {
         const auto = autoregulateRemainingSets(nextSets, setIdx, ex.loadType);
         nextSets = auto.sets;
       }
@@ -407,6 +721,22 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     const nextWeight = Math.max(0, Math.round((base + delta) * 100) / 100);
     setWeightDraft(String(nextWeight));
     handleEditSetField(exIdx, setIdx, { weight: nextWeight });
+  };
+
+  const toggleDirectWeight = (exIdx: number, setIdx: number) => {
+    if (showDirectWeight) {
+      setShowDirectWeight(false);
+      return;
+    }
+    const currentWeight = draft.exercises[exIdx]?.sets[setIdx]?.weight;
+    setWeightDraft(
+      currentWeight !== null &&
+        currentWeight !== undefined &&
+        Number.isFinite(currentWeight)
+        ? String(currentWeight)
+        : ''
+    );
+    setShowDirectWeight(true);
   };
 
   const handleWeightDraftChange = (exIdx: number, setIdx: number, raw: string) => {
@@ -442,32 +772,77 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     }
   };
 
-  const handleAddSet = (exIdx: number) => {
-    const ex = draft.exercises[exIdx];
-    const last = ex.sets[ex.sets.length - 1];
-    const newSet: LoggedSet = {
-      id: `${ex.slotId}-extra-${Date.now()}`,
-      setNumber: ex.sets.length + 1,
-      targetReps: last?.targetReps ?? 8,
-      targetRpe: last?.targetRpe ?? 7,
-      weight: last?.weight ?? (ex.loadType === 'bw' ? 0 : null),
-      reps: last?.reps ?? 8,
-      rpe: last?.targetRpe ?? 7,
-      completed: false,
-      suggestedWeight: last?.weight ?? null,
-      e1rm: null,
-    };
-    const nextExercises = draft.exercises.map((item, i) =>
-      i === exIdx ? { ...item, sets: [...item.sets, newSet] } : item
-    );
-    onUpdateDraft({ ...draft, exercises: nextExercises });
-  };
-
   const handleTogglePainFlag = (exIdx: number) => {
     const nextExercises = draft.exercises.map((ex, i) =>
       i === exIdx ? { ...ex, painFlag: !ex.painFlag } : ex
     );
     onUpdateDraft({ ...draft, exercises: nextExercises });
+  };
+
+  const handlePreviousStep = () => {
+    if (!lastCompletedStep) return;
+    const { exerciseIndex, kind, warmupIndex, setIndex } = lastCompletedStep;
+    const nextExercises = draft.exercises.map((ex, i) => {
+      if (i !== exerciseIndex) return ex;
+      if (kind === 'warmup' && warmupIndex !== undefined) {
+        return {
+          ...ex,
+          warmups: ex.warmups.map((w, j) =>
+            j === warmupIndex ? { ...w, completed: false } : w
+          ),
+        };
+      }
+      if (kind === 'set' && setIndex !== undefined) {
+        return {
+          ...ex,
+          sets: ex.sets.map((s, j) =>
+            j === setIndex
+              ? {
+                  ...s,
+                  completed: false,
+                  skipped: false,
+                  rpe: s.targetRpe,
+                  e1rm: null,
+                }
+              : s
+          ),
+        };
+      }
+      return ex;
+    });
+    setLastLoggedExIdx(null);
+    setShowFinish(false);
+    onUpdateDraft({
+      ...draft,
+      exercises: nextExercises,
+      restEndMs: null,
+    });
+  };
+
+  const handleSkipExercise = (exIdx: number) => {
+    const nextExercises = draft.exercises.map((ex, i) => {
+      if (i !== exIdx) return ex;
+      const nextSets = ex.sets.map((s) =>
+        s.completed ? s : { ...s, skipped: true, completed: false, e1rm: null }
+      );
+      // If any set was already completed, mark remaining warmups complete so they don't linger
+      const hasCompletedSets = nextSets.some((s) => s.completed);
+      const nextWarmups = hasCompletedSets
+        ? ex.warmups.map((w) => ({ ...w, completed: true }))
+        : ex.warmups;
+      return { ...ex, warmups: nextWarmups, sets: nextSets };
+    });
+
+    const nextQueue = buildGuidedStepQueue(nextExercises, includeBonus);
+    const hasNextStep =
+      findFirstIncompleteStepIndex(nextQueue, nextExercises) !== -1;
+
+    setLastLoggedExIdx(null);
+    onUpdateDraft({
+      ...draft,
+      exercises: nextExercises,
+      restEndMs: hasNextStep ? draft.restEndMs : null,
+    });
   };
 
   const handleTrimOneSetForPace = () => {
@@ -495,16 +870,15 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
       };
     });
 
-    if (
-      editingSetKey === `${target.exerciseIndex}-${target.setIndex}` ||
-      (target.pairedTarget &&
-        editingSetKey ===
-          `${target.pairedTarget.exerciseIndex}-${target.pairedTarget.setIndex}`)
-    ) {
-      setEditingSetKey(null);
-    }
+    const nextQueue = buildGuidedStepQueue(nextExercises, includeBonus);
+    const hasNextStep =
+      findFirstIncompleteStepIndex(nextQueue, nextExercises) !== -1;
 
-    onUpdateDraft({ ...draft, exercises: nextExercises });
+    onUpdateDraft({
+      ...draft,
+      exercises: nextExercises,
+      restEndMs: hasNextStep ? draft.restEndMs : null,
+    });
   };
 
   const applyExerciseSwap = (
@@ -516,10 +890,11 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     if (!target) return;
 
     if (scope === 'phase') {
-      onSaveOverride(draft.phase, target.slotId, newDef.id);
+      onSaveOverride(draft.phase, target.slotId, newDef.id, location);
     }
 
-    setEditingSetKey(null);
+    setShowDirectWeight(false);
+    setShowRepsAdjust(false);
 
     // If re-selecting the already active exercise, preserve current sets/weights
     if (newDef.id === target.exerciseId) {
@@ -535,7 +910,9 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
         ? getLastUsedWeightForExercise(newDef.id, sessions)
         : null;
 
-    const computeSuggestedForSet = (s: Pick<LoggedSet, 'targetReps' | 'targetRpe'>) =>
+    const computeSuggestedForSet = (
+      s: Pick<LoggedSet, 'targetReps' | 'targetRpe'>
+    ) =>
       newDef.loadType === 'assisted'
         ? lastAssistedWeight
         : suggestTargetWeight(latestE1rm, s.targetReps, s.targetRpe, newDef.loadType);
@@ -660,516 +1037,703 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
     onUpdateDraft({ ...draft, exercises: nextExercises });
   };
 
-  const totalCompletedSets = draft.exercises.reduce(
-    (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
-    0
-  );
+  // Determine active exercise context (for active step, rest preview, and options menu)
+  const activeExIdx = activeStep ? activeStep.exerciseIndex : null;
+  const activeEx =
+    activeExIdx !== null ? draft.exercises[activeExIdx] ?? null : null;
+  const activeExDef = activeEx
+    ? getExerciseById(activeEx.exerciseId, settings.customExercises)
+    : null;
 
-  const coreExercises = draft.exercises
-    .map((ex, idx) => ({ ex, idx }))
-    .filter((item) => !item.ex.isBonus);
+  // Determine if the exercise just logged overshot its top prescribed RPE
+  const overshotExIdx: number | null = useMemo(() => {
+    if (!showRestScreen) return null;
+    if (
+      lastLoggedExIdx !== null &&
+      draft.exercises[lastLoggedExIdx] &&
+      hasOvershotTopRpe(draft.exercises[lastLoggedExIdx].sets)
+    ) {
+      return lastLoggedExIdx;
+    }
+    if (
+      lastCompletedStep &&
+      lastCompletedStep.kind === 'set' &&
+      draft.exercises[lastCompletedStep.exerciseIndex] &&
+      hasOvershotTopRpe(draft.exercises[lastCompletedStep.exerciseIndex].sets)
+    ) {
+      return lastCompletedStep.exerciseIndex;
+    }
+    return null;
+  }, [showRestScreen, lastLoggedExIdx, lastCompletedStep, draft.exercises]);
 
-  const bonusExercises = draft.exercises
-    .map((ex, idx) => ({ ex, idx }))
-    .filter((item) => item.ex.isBonus);
+  const overshotEx =
+    overshotExIdx !== null ? draft.exercises[overshotExIdx] ?? null : null;
+  const overshotRemainingCount = overshotEx
+    ? overshotEx.sets.filter((s) => !s.completed && !s.skipped).length
+    : 0;
 
   const elapsedMinutes = Math.max(1, Math.round(pacing.elapsedSec / 60));
 
-  const renderExerciseCard = (ex: WorkoutExerciseLog, exIdx: number) => {
-    const def = getExerciseById(ex.exerciseId, settings.customExercises);
-    const supportsE1rm = ex.loadType !== 'bw' && ex.loadType !== 'assisted';
-    const completedE1rms = supportsE1rm
-      ? ex.sets
-          .filter((s) => s.completed && typeof s.e1rm === 'number' && s.e1rm > 0)
-          .map((s) => s.e1rm as number)
-      : [];
-    const bestSessionE1rm =
-      completedE1rms.length > 0 ? Math.max(...completedE1rms) : null;
-    const prevE1rm = supportsE1rm
-      ? getLatestE1rmForExercise(ex.exerciseId, sessions)
-      : null;
-    const prevAssistPin =
-      ex.loadType === 'assisted'
-        ? getLastUsedWeightForExercise(ex.exerciseId, sessions)
-        : null;
-    const overshotTopRpe = hasOvershotTopRpe(ex.sets);
+  const totalStepsCount = steps.length;
+  const displayStepNum =
+    firstIncompleteIdx >= 0
+      ? Math.min(totalStepsCount, firstIncompleteIdx + 1)
+      : totalStepsCount;
+  const stepProgressPct =
+    totalStepsCount > 0
+      ? Math.min(100, Math.round((completedStepsCount / totalStepsCount) * 100))
+      : 100;
+
+  const bonusDisplayName =
+    bonusExercises.map((ex) => ex.exerciseName).join(' + ') || 'Bonus';
+
+  const canSwitchLocation = totalCompletedSets === 0 && Boolean(onSwitchLocation);
+
+  const renderWarmupStep = (
+    step: GuidedStep,
+    ex: WorkoutExerciseLog,
+    exIdx: number,
+    exDef: ExerciseDef
+  ) => {
+    const wuIdx = step.warmupIndex ?? 0;
+    const wu = ex.warmups[wuIdx];
+    if (!wu) return null;
+
+    const target = formatWarmupTarget(wu, ex.loadType);
+    const pillLabel =
+      ex.warmups.length > 1
+        ? `Warm-Up ${wuIdx + 1} of ${ex.warmups.length}`
+        : 'Warm-Up';
 
     return (
-      <section
-        key={`${ex.slotId}-${exIdx}`}
-        className={`rounded-3xl bg-[#171a21] border overflow-hidden ${
-          ex.painFlag ? 'border-amber-500/60' : 'border-[#2a303d]'
-        }`}
-      >
-        {/* Exercise Header */}
-        <div className="px-4 pt-4 pb-3 border-b border-[#242936]">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
-                  {ex.label}
-                </span>
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
-                    ex.loadType === 'assisted'
-                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
-                      : 'bg-[#20242e] text-gray-300 border-[#2f3646]'
-                  }`}
-                >
-                  {LOAD_TYPE_LABELS[ex.loadType].short}
-                </span>
-              </div>
-              <h2 className="text-lg font-bold text-white leading-tight mt-1">
-                {ex.exerciseName}
-              </h2>
-              <div className="flex items-center gap-3 mt-1 text-[11px] text-gray-400 tnum">
-                {ex.loadType === 'assisted' ? (
-                  <span className="text-sky-300/90">
-                    {prevAssistPin !== null
-                      ? `Prev pin: ${prevAssistPin} lb · Lower pin = stronger`
-                      : 'Assisted · Lower pin = stronger'}
-                  </span>
-                ) : ex.loadType === 'bw' ? (
-                  <span>Bodyweight movement</span>
-                ) : bestSessionE1rm ? (
-                  <span className="text-emerald-400 font-semibold">
-                    Today e1RM: {bestSessionE1rm} lb
-                  </span>
-                ) : prevE1rm ? (
-                  <span>Prev e1RM: {prevE1rm} lb</span>
-                ) : ex.loadType === 'bw_plus' ? (
-                  <span>Start with BW (0) or light added plate</span>
-                ) : (
-                  <span>First time — pick comfortable start weight</span>
-                )}
-              </div>
-            </div>
+      <div className="flex-1 flex flex-col justify-between px-5 pt-4 pb-4 safe-bottom min-h-0">
+        <div className="flex-1 flex flex-col justify-center items-center text-center min-h-0">
+          <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 text-xs font-bold uppercase tracking-wider">
+            <Flame className="w-3.5 h-3.5" />
+            {step.isBonus ? `Bonus · ${pillLabel}` : pillLabel}
+          </span>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setCuesExercise(def)}
-                className="w-9 h-9 rounded-xl bg-[#20242e] border border-[#2a303d] text-gray-300 flex items-center justify-center active:scale-95"
-                aria-label="Setup and form cues"
-                title="Setup & Form Cues"
-              >
-                <Info className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSwapExIdx(exIdx)}
-                className="w-9 h-9 rounded-xl bg-[#20242e] border border-[#2a303d] text-gray-300 flex items-center justify-center active:scale-95"
-                aria-label="Swap exercise"
-                title="Swap Exercise"
-              >
-                <ArrowLeftRight className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleTogglePainFlag(exIdx)}
-                className={`w-9 h-9 rounded-xl border flex items-center justify-center active:scale-95 transition ${
-                  ex.painFlag
-                    ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                    : 'bg-[#20242e] border-[#2a303d] text-gray-500'
-                }`}
-                aria-label="Flag back irritation"
-                title="Flag if this bothered your back"
-              >
-                <AlertCircle className="w-4 h-4" />
-              </button>
-            </div>
+          <div className="mt-4 flex items-center justify-center gap-2 max-w-full">
+            <h1 className="text-[24px] sm:text-[26px] font-extrabold text-white leading-tight tracking-tight min-w-0">
+              {ex.exerciseName}
+            </h1>
+            <button
+              type="button"
+              onClick={() => setCuesExercise(exDef)}
+              aria-label="How to do this exercise"
+              className="shrink-0 w-8 h-8 rounded-full bg-[#1c202a] border border-[#2c3344] text-gray-300 flex items-center justify-center active:scale-95"
+            >
+              <Info className="w-4 h-4" />
+            </button>
           </div>
 
           {ex.painFlag && (
-            <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2">
-              <p className="text-[11px] text-amber-200 leading-snug">
-                Irritation flagged — try stepping down 1 notch on the threat ladder or trimming load.
-              </p>
-              <button
-                type="button"
-                onClick={() => setSwapExIdx(exIdx)}
-                className="shrink-0 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-500 text-black"
-              >
-                Swap
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setSwapExIdx(exIdx)}
+              className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-xs font-semibold text-amber-200 active:scale-95"
+            >
+              <AlertCircle className="w-3.5 h-3.5 text-amber-400" />
+              Back irritated — Tap to Swap
+            </button>
           )}
-        </div>
 
-        {/* Express Warm-Up Strip */}
-        {ex.warmups.length > 0 && (
-          <div className="px-4 py-2.5 bg-[#13161c] border-b border-[#242936] space-y-1.5">
-            <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
-              <Flame className="w-3 h-3 text-amber-400" />
-              {getWarmupStripHeading(ex.loadType)}
+          <div className="mt-6 w-full rounded-3xl bg-[#171a21] border border-[#2a303d] px-5 py-6">
+            <p className="text-[26px] font-extrabold text-white tracking-tight tnum">
+              {target.headline}
             </p>
-            <div className="flex flex-wrap gap-2">
-              {ex.warmups.map((wu, wuIdx) => (
-                <button
-                  key={wu.id}
-                  type="button"
-                  onClick={() => handleToggleWarmup(exIdx, wuIdx)}
-                  className={`flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold border active:scale-95 transition tnum ${
-                    wu.completed
-                      ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300 line-through'
-                      : 'bg-[#20242e] border-[#2e3545] text-gray-200'
-                  }`}
-                >
-                  <span
-                    className={`w-4 h-4 rounded-md flex items-center justify-center ${
-                      wu.completed ? 'bg-emerald-500 text-black' : 'border border-gray-500'
-                    }`}
-                  >
-                    {wu.completed && <Check className="w-3 h-3 stroke-[3]" />}
-                  </span>
-                  {wu.label}
-                </button>
-              ))}
-            </div>
+            <p className="text-xs text-gray-400 mt-1.5">{target.note}</p>
           </div>
-        )}
-
-        {/* Working Sets */}
-        <div className="divide-y divide-[#222733]">
-          {ex.sets.map((s, setIdx) => {
-            const setKey = `${exIdx}-${setIdx}`;
-            const isEditing = editingSetKey === setKey;
-
-            if (s.skipped) {
-              return (
-                <div
-                  key={s.id}
-                  className="px-3.5 py-2.5 flex items-center justify-between bg-[#13161c]/70 text-xs text-gray-500"
-                >
-                  <span>
-                    Set {s.setNumber} ({s.targetReps} @ RPE {formatRpe(s.targetRpe)}) — Skipped
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleEditSetField(exIdx, setIdx, { skipped: false })}
-                    className="text-rose-400 font-semibold"
-                  >
-                    Restore
-                  </button>
-                </div>
-              );
-            }
-
-            const weightLabel = formatWeightPillLabel(s.weight, ex.loadType);
-            const isSuggestedActive =
-              ex.loadType !== 'bw' &&
-              s.suggestedWeight !== null &&
-              s.suggestedWeight !== undefined &&
-              s.weight === s.suggestedWeight &&
-              !s.completed;
-
-            return (
-              <div key={s.id} className={s.completed ? 'bg-emerald-500/[0.06]' : ''}>
-                <div className="px-3 py-3 flex items-center justify-between gap-1.5">
-                  {/* Left: Set # & Target */}
-                  <div className="w-[54px] shrink-0">
-                    <p className="text-xs font-bold text-white leading-tight">
-                      Set {s.setNumber}
-                    </p>
-                    <p className="text-[11px] text-gray-400 tnum leading-tight mt-0.5">
-                      {s.targetReps} @ {formatRpe(s.targetRpe)}
-                    </p>
-                  </div>
-
-                  {/* Middle: Tappable Weight, Reps, RPE pills (sized cleanly for 375px viewports) */}
-                  <div className="flex items-center gap-1 flex-1 min-w-0 justify-center">
-                    <button
-                      type="button"
-                      onClick={() => toggleEditingSet(exIdx, setIdx)}
-                      className={`min-w-[66px] px-2 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 transition ${
-                        isEditing
-                          ? 'bg-rose-500/20 border-rose-500 text-white'
-                          : s.weight === null &&
-                            ex.loadType !== 'bw' &&
-                            ex.loadType !== 'bw_plus'
-                          ? 'bg-[#20242e] border-dashed border-gray-500 text-gray-400'
-                          : 'bg-[#20242e] border-[#2f3646] text-white'
-                      }`}
-                    >
-                      {isSuggestedActive ? (
-                        <span className="inline-flex items-center gap-0.5">
-                          <Sparkles className="w-3 h-3 text-rose-400 shrink-0" />
-                          {weightLabel}
-                        </span>
-                      ) : (
-                        weightLabel
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => toggleEditingSet(exIdx, setIdx)}
-                      className={`min-w-[38px] px-1.5 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 ${
-                        isEditing
-                          ? 'bg-rose-500/20 border-rose-500 text-white'
-                          : 'bg-[#20242e] border-[#2f3646] text-gray-200'
-                      }`}
-                    >
-                      ×{s.reps}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => toggleEditingSet(exIdx, setIdx)}
-                      className={`min-w-[46px] px-1.5 py-2.5 rounded-xl text-[13px] font-bold tnum whitespace-nowrap border active:scale-95 ${
-                        isEditing
-                          ? 'bg-rose-500/20 border-rose-500 text-white'
-                          : s.rpe !== s.targetRpe
-                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
-                          : 'bg-[#20242e] border-[#2f3646] text-rose-300'
-                      }`}
-                    >
-                      @{formatRpe(s.rpe)}
-                    </button>
-                  </div>
-
-                  {/* Right: Big Thumb Confirm Button */}
-                  <button
-                    type="button"
-                    onClick={() => handleToggleSetComplete(exIdx, setIdx)}
-                    aria-label={
-                      s.completed
-                        ? `Uncheck set ${s.setNumber}`
-                        : `Complete set ${s.setNumber}`
-                    }
-                    className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 active:scale-90 transition ${
-                      s.completed
-                        ? 'bg-emerald-500 text-black shadow-md shadow-emerald-950/60'
-                        : 'bg-[#242a38] border border-[#363f54] text-gray-300 hover:border-rose-500'
-                    }`}
-                  >
-                    <Check className="w-5 h-5 stroke-[2.75]" />
-                  </button>
-                </div>
-
-                {/* Inline Zero-Friction Stepper Drawer */}
-                {isEditing && (
-                  <div className="px-4 pb-4 pt-2.5 bg-[#12151c] border-t border-[#242936] space-y-3">
-                    {/* 2-Row Weight Stepper */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-gray-400">
-                          {ex.loadType === 'assisted'
-                            ? 'Assist Pin'
-                            : `Weight (${LOAD_TYPE_LABELS[ex.loadType].short})`}
-                        </span>
-                        <span className="text-[10px] text-gray-500 text-right">
-                          {LOAD_TYPE_LABELS[ex.loadType].hint}
-                        </span>
-                      </div>
-
-                      <div className="relative">
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={weightDraft}
-                          placeholder={
-                            ex.loadType === 'bw' || ex.loadType === 'bw_plus'
-                              ? '0 (BW)'
-                              : '0'
-                          }
-                          aria-label={`Weight for set ${s.setNumber}`}
-                          onChange={(e) =>
-                            handleWeightDraftChange(exIdx, setIdx, e.target.value)
-                          }
-                          onBlur={() => handleWeightDraftBlur(exIdx, setIdx)}
-                          className="w-full py-2.5 pl-4 pr-14 rounded-xl bg-[#0f1115] border border-rose-500/60 text-center text-base font-bold text-white tnum focus:outline-none focus:border-rose-400"
-                        />
-                        <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-gray-400">
-                          {ex.loadType === 'db_per_hand'
-                            ? 'lb/ea'
-                            : ex.loadType === 'assisted'
-                            ? 'lb pin'
-                            : 'lb'}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-6 gap-1.5">
-                        {[-10, -5, -2.5, 2.5, 5, 10].map((d) => (
-                          <button
-                            key={d}
-                            type="button"
-                            onClick={() => applyWeightDelta(exIdx, setIdx, d)}
-                            className={`py-2.5 rounded-xl text-xs font-bold tnum active:scale-95 border ${
-                              d < 0
-                                ? 'bg-[#20242e] border-[#2d3445] text-gray-200'
-                                : 'bg-[#20242e] border-rose-500/30 text-rose-200'
-                            }`}
-                          >
-                            {d > 0 ? `+${d}` : d}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Reps stepper */}
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-gray-400">
-                        Reps Completed (target {s.targetReps})
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleEditSetField(exIdx, setIdx, {
-                              reps: Math.max(1, s.reps - 1),
-                            })
-                          }
-                          className="w-10 py-2 rounded-xl bg-[#20242e] font-bold text-sm text-gray-200 active:scale-95"
-                        >
-                          -1
-                        </button>
-                        <span className="w-8 text-center font-bold text-white tnum">
-                          {s.reps}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleEditSetField(exIdx, setIdx, {
-                              reps: s.reps + 1,
-                            })
-                          }
-                          className="w-10 py-2 rounded-xl bg-[#20242e] font-bold text-sm text-gray-200 active:scale-95"
-                        >
-                          +1
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* RPE horizontal strip */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-[11px] font-semibold text-gray-400">
-                          Actual RPE (target @{formatRpe(s.targetRpe)})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowRpeGuide(true)}
-                          className="text-[11px] font-semibold text-rose-400 inline-flex items-center gap-1"
-                        >
-                          <HelpCircle className="w-3.5 h-3.5" />
-                          RPE Guide
-                        </button>
-                      </div>
-                      <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-1">
-                        {RPE_CHOICES.map((val) => (
-                          <button
-                            key={val}
-                            type="button"
-                            onClick={() => handleEditSetField(exIdx, setIdx, { rpe: val })}
-                            className={`px-3 py-2 rounded-xl text-xs font-bold shrink-0 tnum transition ${
-                              s.rpe === val
-                                ? 'bg-[#e11d48] text-white'
-                                : 'bg-[#20242e] text-gray-300 border border-[#2a303d]'
-                            }`}
-                          >
-                            @{formatRpe(val)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Row Actions */}
-                    <div className="flex items-center justify-between pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleEditSetField(exIdx, setIdx, { skipped: true });
-                          setEditingSetKey(null);
-                        }}
-                        className="text-xs font-semibold text-gray-400 hover:text-amber-300"
-                      >
-                        Skip Set
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (s.completed) {
-                            setEditingSetKey(null);
-                          } else {
-                            handleToggleSetComplete(exIdx, setIdx);
-                          }
-                        }}
-                        className="px-4 py-2 rounded-xl bg-emerald-500 text-black text-xs font-bold flex items-center gap-1.5 active:scale-95"
-                      >
-                        <Check className="w-3.5 h-3.5 stroke-[3]" />
-                        {s.completed ? 'Update Set' : 'Log Set & Start Rest'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
         </div>
 
-        {/* Derived Overshoot Tip (V38) */}
-        {overshotTopRpe && (
-          <div className="mx-4 my-2.5 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-snug">
-            {ex.loadType === 'bw'
-              ? 'Top RPE reached early — per BBM guide you can trim reps or skip the final set and move on.'
-              : ex.loadType === 'assisted'
-              ? 'Top RPE reached early — increase assist pin counterweight or per BBM guide skip the final set and move on.'
-              : 'Top RPE reached early — remaining target weights auto-adjusted down, or per BBM guide you can skip the final set and move on.'}
-          </div>
-        )}
-
-        {/* Footer: + Add Set */}
-        <div className="px-4 py-2.5 bg-[#13161c] border-t border-[#222733] flex items-center justify-between">
+        <div className="shrink-0 pt-4 space-y-2">
           <button
             type="button"
-            onClick={() => handleAddSet(exIdx)}
-            className="text-xs font-semibold text-gray-300 inline-flex items-center gap-1.5 py-1 active:scale-95"
+            onClick={() => handleCompleteWarmup(exIdx, wuIdx, false)}
+            className="w-full py-4 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-lg shadow-lg shadow-amber-950/40 active:scale-[0.98] transition"
           >
-            <Plus className="w-3.5 h-3.5 text-rose-400" />
-            Add Set
+            Done — 30s Rest
           </button>
-          <span className="text-[11px] text-gray-500 tnum">
-            {ex.sets.filter((s) => s.completed).length}/
-            {ex.sets.filter((s) => !s.skipped).length} done
-          </span>
+          <button
+            type="button"
+            onClick={() => handleCompleteWarmup(exIdx, wuIdx, true)}
+            className="w-full py-2.5 rounded-xl text-sm font-semibold text-gray-400 hover:text-gray-200 active:scale-95 transition"
+          >
+            Skip Warm-Up
+          </button>
         </div>
-      </section>
+      </div>
     );
   };
 
+  const renderWorkingSetStep = (
+    step: GuidedStep,
+    ex: WorkoutExerciseLog,
+    exIdx: number,
+    exDef: ExerciseDef
+  ) => {
+    const setIdx = step.setIndex ?? 0;
+    const currentSet = ex.sets[setIdx];
+    if (!currentSet) return null;
+
+    const ord = getSetOrdinalInfo(ex, setIdx);
+    const pillBase =
+      step.isSupersetRound && step.supersetRoundNum && step.supersetRoundsTotal
+        ? `Floor Round ${step.supersetRoundNum} of ${step.supersetRoundsTotal}`
+        : `Set ${ord.current} of ${ord.total}`;
+    const pillLabel = step.isBonus ? `Bonus · ${pillBase}` : pillBase;
+
+    const effortInfo = describeEffortPlainEnglish(currentSet.targetRpe);
+    const weightDisplay = formatWeightButtonDisplay(currentSet.weight, ex.loadType);
+
+    const easySubLabel =
+      ex.loadType === 'bw'
+        ? 'easier'
+        : ex.loadType === 'assisted'
+        ? '−pin next'
+        : '+wt next';
+    const hardSubLabel =
+      ex.loadType === 'bw'
+        ? 'harder'
+        : ex.loadType === 'assisted'
+        ? '+pin next'
+        : '−wt next';
+
+    return (
+      <div className="flex-1 flex flex-col justify-between px-4 pt-3 pb-4 safe-bottom min-h-0">
+        {/* Top/Center Guided Focus Block */}
+        <div className="flex-1 flex flex-col justify-center min-h-0 space-y-4">
+          {/* Pill & Exercise Title */}
+          <div className="text-center">
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider border ${
+                step.isSupersetRound
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  : 'bg-[#171a21] border-[#2d3546] text-rose-300'
+              }`}
+            >
+              {pillLabel}
+            </span>
+
+            <div className="mt-2.5 flex items-center justify-center gap-2 max-w-full">
+              <h1 className="text-[24px] sm:text-[26px] font-extrabold text-white leading-tight tracking-tight min-w-0">
+                {ex.exerciseName}
+              </h1>
+              <button
+                type="button"
+                onClick={() => setCuesExercise(exDef)}
+                aria-label="How to do this exercise"
+                className="shrink-0 w-8 h-8 rounded-full bg-[#1c202a] border border-[#2c3344] text-gray-300 flex items-center justify-center active:scale-95"
+              >
+                <Info className="w-4 h-4" />
+              </button>
+            </div>
+
+            {ex.painFlag && (
+              <button
+                type="button"
+                onClick={() => setSwapExIdx(exIdx)}
+                className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-xs font-semibold text-amber-200 active:scale-95"
+              >
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400" />
+                Back irritated — Tap to Swap
+              </button>
+            )}
+          </div>
+
+          {/* Clear Target Block */}
+          <div className="rounded-3xl bg-[#171a21] border border-[#2a303d] px-4 py-4 text-center">
+            <div className="flex items-baseline justify-center gap-2.5 flex-wrap">
+              <span className="text-[30px] font-extrabold text-white tracking-tight leading-none tnum">
+                {currentSet.reps} reps
+              </span>
+              <span className="text-gray-500 font-bold">·</span>
+              <span className="text-lg font-bold text-rose-300 leading-tight">
+                {effortInfo.label}
+              </span>
+            </div>
+            <p className="text-xs text-gray-400 mt-1.5 tnum">
+              (RPE {formatRpe(currentSet.targetRpe)})
+              {currentSet.reps !== currentSet.targetReps
+                ? ` · Target ${currentSet.targetReps} reps`
+                : ` · ${effortInfo.detail}`}
+            </p>
+          </div>
+
+          {/* Right-On-Screen Weight Control */}
+          <div>
+            {ex.loadType === 'bw' ? (
+              <div className="flex flex-col items-center">
+                <span className="inline-flex items-center px-5 py-2.5 rounded-2xl bg-[#171a21] border border-[#2a303d] text-base font-bold text-gray-200">
+                  Bodyweight
+                </span>
+                <p className="text-[11px] text-gray-400 mt-1.5">
+                  No extra weight needed
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[46px_46px_1fr_46px_46px] gap-1.5 items-center">
+                  <button
+                    type="button"
+                    onClick={() => applyWeightDelta(exIdx, setIdx, -10)}
+                    className="h-12 rounded-2xl bg-[#1c202a] border border-[#2c3344] text-xs font-bold text-gray-200 tnum active:scale-95 transition"
+                  >
+                    −10
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyWeightDelta(exIdx, setIdx, -5)}
+                    className="h-12 rounded-2xl bg-[#1c202a] border border-[#2c3344] text-xs font-bold text-gray-200 tnum active:scale-95 transition"
+                  >
+                    −5
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => toggleDirectWeight(exIdx, setIdx)}
+                    aria-label="Edit weight directly"
+                    aria-expanded={showDirectWeight}
+                    className={`h-12 px-2 rounded-2xl border font-extrabold tnum whitespace-nowrap flex items-center justify-center active:scale-[0.98] transition ${
+                      showDirectWeight
+                        ? 'bg-rose-500/15 border-rose-500 text-white text-lg'
+                        : weightDisplay.isUnset
+                        ? ex.loadType === 'assisted'
+                          ? 'bg-[#171a21] border-dashed border-sky-500/50 text-sky-300 text-base'
+                          : 'bg-[#171a21] border-dashed border-rose-500/50 text-rose-300 text-base'
+                        : 'bg-[#171a21] border-[#323a4c] text-white text-xl'
+                    }`}
+                  >
+                    {weightDisplay.text}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => applyWeightDelta(exIdx, setIdx, 5)}
+                    className="h-12 rounded-2xl bg-[#1c202a] border border-rose-500/30 text-xs font-bold text-rose-200 tnum active:scale-95 transition"
+                  >
+                    +5
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyWeightDelta(exIdx, setIdx, 10)}
+                    className="h-12 rounded-2xl bg-[#1c202a] border border-rose-500/30 text-xs font-bold text-rose-200 tnum active:scale-95 transition"
+                  >
+                    +10
+                  </button>
+                </div>
+
+                {showDirectWeight && (
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => applyWeightDelta(exIdx, setIdx, -2.5)}
+                      className="h-11 px-2.5 rounded-xl bg-[#20242e] border border-[#2d3445] text-xs font-bold text-gray-200 tnum active:scale-95 shrink-0"
+                    >
+                      −2.5
+                    </button>
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        enterKeyHint="done"
+                        value={weightDraft}
+                        placeholder="0"
+                        aria-label="Enter weight"
+                        autoFocus
+                        onChange={(e) =>
+                          handleWeightDraftChange(exIdx, setIdx, e.target.value)
+                        }
+                        onBlur={() => handleWeightDraftBlur(exIdx, setIdx)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                            setShowDirectWeight(false);
+                          }
+                        }}
+                        className="w-full h-11 pl-3 pr-12 rounded-xl bg-[#0f1115] border border-rose-500/60 text-center text-base font-bold text-white tnum focus:outline-none focus:border-rose-400"
+                      />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-gray-400">
+                        {getWeightUnitSuffix(ex.loadType)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => applyWeightDelta(exIdx, setIdx, 2.5)}
+                      className="h-11 px-2.5 rounded-xl bg-[#20242e] border border-rose-500/30 text-xs font-bold text-rose-200 tnum active:scale-95 shrink-0"
+                    >
+                      +2.5
+                    </button>
+                  </div>
+                )}
+
+                <p
+                  className={`text-[11px] text-center ${
+                    ex.loadType === 'assisted' ? 'text-sky-300/90' : 'text-gray-400'
+                  }`}
+                >
+                  {getWeightWhisper(ex.loadType)}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom 1-Tap Effort Finish Zone */}
+        <div className="shrink-0 pt-3 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => handleLogWorkingSet(exIdx, setIdx, 'just_right')}
+            className="w-full py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-lg shadow-lg shadow-emerald-950/45 active:scale-[0.98] transition flex items-center justify-center gap-2"
+          >
+            <span>Just Right</span>
+            <Check className="w-5 h-5 stroke-[3]" />
+          </button>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => handleLogWorkingSet(exIdx, setIdx, 'too_easy')}
+              className="py-3 px-3 rounded-2xl bg-[#171a21] border border-[#2d3546] hover:border-sky-500/50 active:scale-[0.98] transition text-center"
+            >
+              <span className="block text-sm font-bold text-white">Too Easy</span>
+              <span className="block text-[11px] font-medium text-sky-300 mt-0.5">
+                {easySubLabel}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleLogWorkingSet(exIdx, setIdx, 'too_hard')}
+              className="py-3 px-3 rounded-2xl bg-[#171a21] border border-[#2d3546] hover:border-amber-500/50 active:scale-[0.98] transition text-center"
+            >
+              <span className="block text-sm font-bold text-white">Too Hard</span>
+              <span className="block text-[11px] font-medium text-amber-300 mt-0.5">
+                {hardSubLabel}
+              </span>
+            </button>
+          </div>
+
+          {/* Subtle Different Reps? toggle */}
+          <div className="pt-0.5 flex flex-col items-center">
+            {showRepsAdjust ? (
+              <div className="flex items-center justify-center gap-3 py-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleEditSetField(exIdx, setIdx, {
+                      reps: Math.max(1, currentSet.reps - 1),
+                    })
+                  }
+                  className="w-11 h-9 rounded-xl bg-[#20242e] border border-[#2f3646] text-sm font-bold text-gray-200 tnum active:scale-95"
+                >
+                  −1
+                </button>
+                <span className="min-w-[76px] text-center text-sm font-bold text-white tnum">
+                  {currentSet.reps} reps
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleEditSetField(exIdx, setIdx, {
+                      reps: currentSet.reps + 1,
+                    })
+                  }
+                  className="w-11 h-9 rounded-xl bg-[#20242e] border border-[#2f3646] text-sm font-bold text-gray-200 tnum active:scale-95"
+                >
+                  +1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRepsAdjust(false)}
+                  className="px-2.5 h-9 rounded-xl text-xs font-semibold text-gray-400 hover:text-white"
+                >
+                  Done
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowRepsAdjust(true)}
+                className="py-1 px-3 text-xs font-semibold text-gray-400 hover:text-gray-200 active:scale-95 transition"
+              >
+                Different reps?
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderRestScreen = (nextStep: GuidedStep, nextEx: WorkoutExerciseLog) => {
+    const preview = formatUpNextPreview(nextStep, draft.exercises);
+    const restPct =
+      restTotalSec > 0
+        ? Math.max(
+            0,
+            Math.min(100, ((restTotalSec - restRemainingSec) / restTotalSec) * 100)
+          )
+        : 100;
+
+    return (
+      <div className="flex-1 flex flex-col justify-between px-5 pt-4 pb-4 safe-bottom min-h-0">
+        {/* Top/Center Countdown */}
+        <div className="flex-1 flex flex-col justify-center items-center min-h-0">
+          <p className="text-xs font-bold uppercase tracking-widest text-gray-400">
+            {restLabel}
+          </p>
+          <p className="mt-2 text-[68px] font-extrabold tracking-tight leading-none text-white tnum">
+            {formatClock(restRemainingSec)}
+          </p>
+
+          <div className="mt-4 w-full max-w-[260px] h-2 rounded-full bg-[#1d222f] overflow-hidden">
+            <div
+              className={`h-full transition-all duration-300 ${
+                restRemainingSec === 0 ? 'bg-emerald-400' : 'bg-[#e11d48]'
+              }`}
+              style={{ width: `${restPct}%` }}
+            />
+          </div>
+
+          <div className="mt-6 w-full space-y-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => adjustRest(-15)}
+                className="py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] text-sm font-bold text-gray-200 tnum active:scale-95 transition"
+              >
+                −15s
+              </button>
+              <button
+                type="button"
+                onClick={() => adjustRest(30)}
+                className="py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] text-sm font-bold text-gray-200 tnum active:scale-95 transition"
+              >
+                +30s
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={dismissRest}
+              className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-extrabold text-base shadow-lg shadow-rose-950/45 active:scale-[0.98] transition flex items-center justify-center gap-2"
+            >
+              <span>Skip Rest</span>
+              <ArrowRight className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Bottom: Up Next Preview + Optional Smart Chips */}
+        <div className="shrink-0 pt-4 space-y-2.5">
+          <div
+            className={`rounded-3xl border p-4 ${
+              nextStep.stationSwitchBefore
+                ? 'bg-amber-500/10 border-amber-500/35'
+                : 'bg-[#171a21] border-[#2a303d]'
+            }`}
+          >
+            {nextStep.stationSwitchBefore ? (
+              <>
+                <div className="flex items-center gap-1.5 text-amber-300">
+                  <Footprints className="w-4 h-4 shrink-0" />
+                  <p className="text-[11px] font-bold uppercase tracking-wider">
+                    Next Station · {preview.badge}
+                  </p>
+                </div>
+                <p className="text-lg font-extrabold text-white mt-1 leading-snug">
+                  Walk to {nextEx.exerciseName}
+                </p>
+                {preview.targetLine && (
+                  <p className="text-sm font-semibold text-amber-200/90 mt-0.5 tnum">
+                    {preview.targetLine}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                  Up Next · {preview.badge}
+                </p>
+                <p className="text-base font-bold text-white mt-1 leading-snug">
+                  {nextEx.exerciseName}
+                </p>
+                {preview.targetLine && (
+                  <p className="text-sm font-semibold text-rose-300 mt-0.5 tnum">
+                    {preview.targetLine}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+
+          {overshotExIdx !== null && overshotEx && overshotRemainingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => handleSkipExercise(overshotExIdx)}
+              className="w-full px-4 py-3 rounded-2xl bg-amber-500/12 border border-amber-500/40 text-left active:scale-[0.99] transition"
+            >
+              <p className="text-xs font-bold text-amber-300">
+                Hit ceiling early — Skip remaining{' '}
+                {overshotRemainingCount === 1
+                  ? 'set?'
+                  : `${overshotRemainingCount} sets?`}
+              </p>
+              <p className="text-[11px] text-amber-100/80 mt-0.5">
+                {overshotEx.loadType === 'assisted'
+                  ? 'Per BBM guide, move on or add assist pin counterweight.'
+                  : overshotEx.loadType === 'bw'
+                  ? 'Per BBM guide, you can move on and save energy.'
+                  : 'Remaining load auto-trimmed down, or tap to move on.'}
+              </p>
+            </button>
+          )}
+
+          {pacing.suggestTrimSet && trimTarget && (
+            <button
+              type="button"
+              onClick={handleTrimOneSetForPace}
+              className="w-full px-4 py-3 rounded-2xl bg-amber-500/12 border border-amber-500/40 flex items-center justify-between gap-3 active:scale-[0.99] transition"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Scissors className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="text-xs font-bold text-amber-200 truncate">
+                  {trimTarget.pairedTarget
+                    ? 'Trim 1 pair to finish by 30:00'
+                    : 'Trim 1 set to finish by 30:00'}
+                </span>
+              </div>
+              <span className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500 text-black text-[11px] font-bold">
+                Trim
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const renderBonusGate = () => (
+    <div className="flex-1 flex flex-col justify-between px-5 pt-6 pb-4 safe-bottom min-h-0">
+      <div className="flex-1 flex flex-col justify-center items-center text-center min-h-0">
+        <div className="w-16 h-16 rounded-3xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center">
+          <Sparkles className="w-8 h-8" />
+        </div>
+
+        <h1 className="mt-5 text-[28px] font-extrabold text-white leading-tight tracking-tight">
+          Core Workout Complete!
+        </h1>
+
+        <span className="mt-3 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-sm font-bold tnum">
+          <Clock className="w-4 h-4" />
+          {formatClock(pacing.remainingSec)} left on the clock
+        </span>
+
+        <div className="mt-6 w-full rounded-3xl bg-[#171a21] border border-[#2a303d] p-4 text-center">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-gray-400">
+            Optional Bonus Available
+          </p>
+          <p className="text-base font-bold text-white mt-1">{bonusDisplayName}</p>
+          <p className="text-xs text-gray-400 mt-1">
+            You finished ahead of schedule. Wrap up now or add the bonus station.
+          </p>
+        </div>
+      </div>
+
+      <div className="shrink-0 pt-4 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setShowFinish(true)}
+          className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-extrabold text-base shadow-lg shadow-rose-950/50 active:scale-[0.98] transition"
+        >
+          Finish Workout
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            unlockAudio();
+            onUpdateDraft({
+              ...draft,
+              bonusAccepted: true,
+              bonusExpanded: true,
+              restEndMs: null,
+            });
+          }}
+          className="w-full px-4 py-4 rounded-2xl bg-[#171a21] border border-emerald-500/45 text-emerald-300 font-bold text-base leading-snug active:scale-[0.98] transition"
+        >
+          Do Bonus ({bonusDisplayName})
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderAllDoneFallback = () => (
+    <div className="flex-1 flex flex-col justify-between px-5 pt-6 pb-4 safe-bottom min-h-0">
+      <div className="flex-1 flex flex-col justify-center items-center text-center min-h-0">
+        <div className="w-16 h-16 rounded-3xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center">
+          <Check className="w-8 h-8 stroke-[2.75]" />
+        </div>
+        <h1 className="mt-5 text-[28px] font-extrabold text-white leading-tight">
+          Workout Complete!
+        </h1>
+        <p className="mt-2 text-sm text-gray-400 tnum">
+          {totalCompletedSets} {totalCompletedSets === 1 ? 'set' : 'sets'} logged ·{' '}
+          {elapsedMinutes} min
+        </p>
+      </div>
+
+      <div className="shrink-0 pt-4 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setShowFinish(true)}
+          className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-extrabold text-base shadow-lg shadow-rose-950/50 active:scale-[0.98] transition"
+        >
+          Finish &amp; Check-In
+        </button>
+        {lastCompletedStep && (
+          <button
+            type="button"
+            onClick={handlePreviousStep}
+            className="w-full py-3 rounded-2xl bg-[#171a21] border border-[#2a303d] text-gray-300 font-semibold text-sm inline-flex items-center justify-center gap-2 active:scale-[0.98] transition"
+          >
+            <Undo2 className="w-4 h-4" />
+            Redo Last Step
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <div
-      className={`min-h-screen bg-[#0f1115] ${restEndMs ? 'pb-44' : 'pb-32'}`}
-      style={{
-        paddingBottom: restEndMs
-          ? 'calc(11rem + var(--safe-bottom))'
-          : 'calc(8rem + var(--safe-bottom))',
-      }}
-    >
-      {/* Sticky 30:00 Pacing Header */}
-      <header className="sticky top-0 z-30 bg-[#0f1115]/95 backdrop-blur-md border-b border-[#232836] safe-top">
-        <div className="max-w-lg mx-auto px-4 py-2.5 flex items-center justify-between gap-2">
+    <div className="h-[100dvh] bg-[#0f1115] text-[#f3f4f6] flex flex-col overflow-hidden">
+      {/* Minimal Guided Top Bar */}
+      <header className="shrink-0 bg-[#0f1115]/95 backdrop-blur-md border-b border-[#232836] safe-top z-30">
+        <div className="max-w-lg mx-auto px-4 py-2 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={onExit}
-            className="p-2 -ml-1 rounded-xl bg-[#171a21] border border-[#2a303d] text-gray-300 active:scale-95"
-            aria-label="Back to Today"
+            aria-label="Exit workout (draft saved)"
+            className="w-10 h-10 rounded-xl bg-[#171a21] border border-[#2a303d] text-gray-300 flex items-center justify-center active:scale-95 transition"
           >
-            <ArrowLeft className="w-5 h-5" />
+            <X className="w-5 h-5" />
           </button>
 
-          {/* Center 30:00 Countdown Clock */}
           <button
             type="button"
             onClick={() => {
               if (!draft.startedAt) onUpdateDraft(ensureClockStarted(draft));
             }}
-            className="flex flex-col items-center"
+            className="flex flex-col items-center min-w-0"
           >
-            <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-semibold text-gray-400 tnum truncate">
+              {showBonusGate
+                ? 'Core Complete'
+                : showAllDone
+                ? 'Workout Complete'
+                : `Step ${displayStepNum} of ${totalStepsCount}`}
+            </span>
+            <div className="flex items-center gap-1.5 mt-0.5">
               <Clock
-                className={`w-4 h-4 ${
+                className={`w-3.5 h-3.5 ${
                   pacing.status === 'overtime'
                     ? 'text-rose-400'
                     : pacing.status === 'behind' || pacing.status === 'tight'
@@ -1177,252 +1741,98 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
                     : 'text-emerald-400'
                 }`}
               />
-              <span className="text-lg font-extrabold tracking-tight text-white tnum">
+              <span
+                className={`text-base font-extrabold tracking-tight leading-none tnum ${
+                  pacing.status === 'overtime' ? 'text-rose-300' : 'text-white'
+                }`}
+              >
                 {pacing.status === 'overtime'
                   ? `+${formatClock(pacing.overtimeSec)}`
                   : formatClock(pacing.remainingSec)}
               </span>
             </div>
-            <span
-              className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
-                pacing.status === 'idle'
-                  ? 'bg-[#20242e] text-gray-400'
-                  : pacing.status === 'on_pace'
-                  ? 'bg-emerald-500/15 text-emerald-300'
-                  : pacing.status === 'tight'
-                  ? 'bg-amber-500/15 text-amber-300'
-                  : 'bg-rose-500/20 text-rose-300'
-              }`}
-            >
-              {pacing.status === 'idle'
-                ? 'Tap Set or Here to Start 30:00'
-                : pacing.status === 'on_pace'
-                ? `On Pace · Rest ${formatClock(pacing.recommendedRestSec)}`
-                : pacing.status === 'tight'
-                ? `Tight · Rest ${formatClock(pacing.recommendedRestSec)}`
-                : pacing.status === 'behind'
-                ? `Behind · Rest ${formatClock(pacing.recommendedRestSec)}`
-                : '30:00 Reached · Overtime'}
-            </span>
           </button>
 
           <button
             type="button"
-            onClick={() => setShowFinish(true)}
-            className="px-3.5 py-2 rounded-xl bg-[#e11d48] text-white text-xs font-bold active:scale-95 shadow"
+            onClick={() => setShowOptions(true)}
+            aria-label="Workout options"
+            className="w-10 h-10 rounded-xl bg-[#171a21] border border-[#2a303d] text-gray-200 flex items-center justify-center active:scale-95 transition"
           >
-            Finish
+            <MoreHorizontal className="w-5 h-5" />
           </button>
         </div>
 
-        {/* 30-Min Progress Bar */}
+        {/* Slim Step Progress Bar */}
         <div className="h-1 w-full bg-[#1b202b]">
           <div
-            className={`h-full transition-all duration-500 ${
-              pacing.status === 'overtime'
-                ? 'bg-rose-500'
-                : pacing.status === 'behind'
-                ? 'bg-amber-500'
-                : 'bg-emerald-500'
+            className={`h-full transition-all duration-300 ${
+              stepProgressPct >= 100 ? 'bg-emerald-500' : 'bg-[#e11d48]'
             }`}
-            style={{
-              width: `${Math.min(100, (pacing.elapsedSec / 1800) * 100)}%`,
-            }}
+            style={{ width: `${stepProgressPct}%` }}
           />
         </div>
       </header>
 
-      <main className="max-w-lg mx-auto px-4 pt-4 space-y-4">
-        {/* Session Meta Banner */}
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-wider text-rose-400">
-              Phase {draft.phase} · Week {draft.week} · Day {draft.day}
-            </p>
-            <h1 className="text-base font-bold text-white">{prescription.title}</h1>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowRpeGuide(true)}
-            className="px-3 py-1.5 rounded-xl bg-[#171a21] border border-[#2a303d] text-xs font-semibold text-gray-300 inline-flex items-center gap-1.5"
-          >
-            <HelpCircle className="w-3.5 h-3.5 text-rose-400" />
-            RPE Guide
-          </button>
-        </div>
-
-        {/* Dynamic Smart Pace Trim Nudge */}
-        {pacing.suggestTrimSet && trimTarget && (
-          <div className="p-3.5 rounded-2xl bg-amber-500/12 border border-amber-500/40 flex items-center justify-between gap-3">
-            <div className="text-xs text-amber-100 leading-snug">
-              <p className="font-bold text-amber-300">Tight for 30:00</p>
-              <p>
-                Rest is auto-trimmed to {formatClock(pacing.recommendedRestSec)}. Drop{' '}
-                {trimTarget.pairedTarget ? '1 superset round' : '1 repeat set'} to finish on time?
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleTrimOneSetForPace}
-              className="shrink-0 px-3 py-2 rounded-xl bg-amber-500 text-black text-xs font-bold inline-flex items-center gap-1.5 active:scale-95"
-            >
-              <Scissors className="w-3.5 h-3.5" />
-              {trimTarget.pairedTarget ? 'Trim 1 Pair' : 'Trim 1 Set'}
-            </button>
-          </div>
-        )}
-
-        {/* Phase 1 Floor Superset Hint + Core Exercise Cards */}
-        {coreExercises.map(({ ex, idx }, pos) => {
-          const prevEx = pos > 0 ? coreExercises[pos - 1].ex : null;
-          const showSupersetDivider = ex.isSupersetPair && (!prevEx || !prevEx.isSupersetPair);
-          return (
-            <React.Fragment key={`${ex.slotId}-${idx}`}>
-              {showSupersetDivider && (
-                <div className="px-3.5 py-2 rounded-2xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-between">
-                  <span className="text-xs font-bold text-rose-300">
-                    Floor Rehab Superset (~4 min)
-                  </span>
-                  <span className="text-[11px] text-gray-300">
-                    Alternate A ↔ B · 35s between
-                  </span>
-                </div>
-              )}
-              {renderExerciseCard(ex, idx)}
-            </React.Fragment>
-          );
-        })}
-
-        {/* Collapsed "If Time Remains (Bonus)" Section */}
-        {bonusExercises.length > 0 && (
-          <div className="space-y-3 pt-1">
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateDraft({ ...draft, bonusExpanded: !draft.bonusExpanded })
-              }
-              className={`w-full px-4 py-3.5 rounded-2xl border flex items-center justify-between transition ${
-                pacing.bonusReady
-                  ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
-                  : 'bg-[#171a21] border-[#2a303d] text-gray-300'
-              }`}
-            >
-              <div className="text-left">
-                <p className="text-xs font-bold uppercase tracking-wider">
-                  {pacing.bonusReady
-                    ? `${formatClock(pacing.remainingSec)} left · Bonus Unlocked!`
-                    : 'If Time Remains (Optional Bonus)'}
-                </p>
-                <p className="text-xs text-gray-400 mt-0.5">
-                  {bonusExercises.map((b) => b.ex.exerciseName).join(' · ')}
-                </p>
-              </div>
-              {draft.bonusExpanded ? (
-                <ChevronUp className="w-5 h-5 shrink-0" />
-              ) : (
-                <ChevronDown className="w-5 h-5 shrink-0" />
-              )}
-            </button>
-
-            {draft.bonusExpanded &&
-              bonusExercises.map(({ ex, idx }) => renderExerciseCard(ex, idx))}
-          </div>
-        )}
-
-        {/* Bottom Complete Session CTA */}
-        <div className="pt-2">
-          <button
-            type="button"
-            onClick={() => setShowFinish(true)}
-            className="w-full py-4 rounded-2xl bg-[#e11d48] hover:bg-[#f43f5e] text-white font-bold text-base shadow-lg shadow-rose-950/50 active:scale-[0.99] transition"
-          >
-            Finish Workout ({totalCompletedSets}{' '}
-            {totalCompletedSets === 1 ? 'Set' : 'Sets'} Logged)
-          </button>
-        </div>
+      {/* Main Single-Step Viewport Body (zero scroll on 375x812 & 390x844; safe overflow fallback) */}
+      <main className="flex-1 min-h-0 overflow-y-auto flex flex-col max-w-lg w-full mx-auto">
+        {showRestScreen && activeStep && activeEx
+          ? renderRestScreen(activeStep, activeEx)
+          : showBonusGate
+          ? renderBonusGate()
+          : showAllDone
+          ? renderAllDoneFallback()
+          : activeStep && activeEx && activeExIdx !== null && activeExDef
+          ? activeStep.kind === 'warmup'
+            ? renderWarmupStep(activeStep, activeEx, activeExIdx, activeExDef)
+            : renderWorkingSetStep(activeStep, activeEx, activeExIdx, activeExDef)
+          : renderAllDoneFallback()}
       </main>
 
-      {/* Floating Rest Timer Pill */}
-      {restEndMs && (
-        <div className="fixed bottom-4 left-0 right-0 z-40 px-4 pointer-events-none safe-bottom">
-          <div className="max-w-lg mx-auto pointer-events-auto rounded-2xl bg-[#1c212c]/95 backdrop-blur-md border border-[#343d52] shadow-2xl overflow-hidden">
-            <div className="h-1 bg-[#2a3142]">
-              <div
-                className={`h-full transition-all duration-300 ${
-                  restRemainingSec === 0 ? 'bg-emerald-400' : 'bg-[#e11d48]'
-                }`}
-                style={{
-                  width: `${
-                    restTotalSec > 0
-                      ? Math.max(
-                          0,
-                          Math.min(
-                            100,
-                            ((restTotalSec - restRemainingSec) / restTotalSec) * 100
-                          )
-                        )
-                      : 100
-                  }%`,
-                }}
-              />
-            </div>
-            <div className="px-4 py-2.5 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <Timer
-                  className={`w-5 h-5 ${
-                    restRemainingSec === 0 ? 'text-emerald-400 animate-pulse' : 'text-rose-400'
-                  }`}
-                />
-                <div>
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                    {restRemainingSec === 0 ? 'Rest Done — Next Set!' : restLabel}
-                  </p>
-                  <p
-                    className={`text-xl font-extrabold leading-none tnum ${
-                      restRemainingSec === 0 ? 'text-emerald-400' : 'text-white'
-                    }`}
-                  >
-                    {formatClock(restRemainingSec)}
-                  </p>
-                </div>
-              </div>
+      {/* Workout Options Sheet */}
+      <WorkoutOptionsSheet
+        open={showOptions}
+        exerciseName={activeEx?.exerciseName ?? null}
+        painFlag={Boolean(activeEx?.painFlag)}
+        canUndoPrevious={Boolean(lastCompletedStep)}
+        previousStepLabel={
+          lastCompletedStep
+            ? formatStepShortLabel(lastCompletedStep, draft.exercises)
+            : null
+        }
+        canSkipExercise={activeExIdx !== null && activeEx !== null}
+        canSwitchLocation={canSwitchLocation}
+        currentLocation={location}
+        onShowCues={() => {
+          if (activeExDef) setCuesExercise(activeExDef);
+        }}
+        onOpenSwap={() => {
+          if (activeExIdx !== null) setSwapExIdx(activeExIdx);
+        }}
+        onTogglePainFlag={() => {
+          if (activeExIdx !== null) handleTogglePainFlag(activeExIdx);
+        }}
+        onPreviousStep={handlePreviousStep}
+        onSkipExercise={() => {
+          if (activeExIdx !== null) handleSkipExercise(activeExIdx);
+        }}
+        onSwitchLocation={
+          onSwitchLocation
+            ? () => onSwitchLocation(location === 'home' ? 'gym' : 'home')
+            : undefined
+        }
+        onFinishEarly={() => setShowFinish(true)}
+        onClose={() => setShowOptions(false)}
+      />
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => adjustRest(-15)}
-                  className="px-2.5 py-2 rounded-xl bg-[#272e3d] text-xs font-bold text-gray-200 tnum active:scale-95"
-                >
-                  -15s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => adjustRest(30)}
-                  className="px-2.5 py-2 rounded-xl bg-[#272e3d] text-xs font-bold text-gray-200 tnum active:scale-95"
-                >
-                  +30s
-                </button>
-                <button
-                  type="button"
-                  onClick={dismissRest}
-                  className="p-2 rounded-xl bg-[#272e3d] text-gray-400 active:scale-95"
-                  aria-label="Dismiss rest timer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modals / Sheets */}
+      {/* Swap Exercise Sheet */}
       {swapExIdx !== null && draft.exercises[swapExIdx] && (
         <SwapExerciseSheet
           open
           movementClass={draft.exercises[swapExIdx].movementClass}
           currentExerciseId={draft.exercises[swapExIdx].exerciseId}
           customExercises={settings.customExercises}
+          location={location}
           onSelect={(ex, scope) => applyExerciseSwap(swapExIdx, ex, scope)}
           onCreateCustom={(ex, scope) => {
             onAddCustomExercise(ex);
@@ -1432,9 +1842,13 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
         />
       )}
 
-      <FormCuesSheet exercise={cuesExercise} onClose={() => setCuesExercise(null)} />
-      <RpeGuideSheet open={showRpeGuide} onClose={() => setShowRpeGuide(false)} />
+      {/* Offline Form & Setup Cues Sheet */}
+      <FormCuesSheet
+        exercise={cuesExercise}
+        onClose={() => setCuesExercise(null)}
+      />
 
+      {/* 5-Second Pain & Effort Check-In Sheet (Conditionally Mounted) */}
       {showFinish && (
         <FinishSessionSheet
           open
@@ -1447,6 +1861,7 @@ export const ActiveWorkoutView: React.FC<ActiveWorkoutViewProps> = ({
             draft.day,
             cursorWeek ?? draft.week
           )}
+          location={location}
           onSave={(payload) => {
             setShowFinish(false);
             onFinishSession(payload);

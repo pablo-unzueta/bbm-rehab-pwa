@@ -1,5 +1,9 @@
 export type PhaseNumber = 1 | 2 | 3;
 
+export type WorkoutLocation = 'gym' | 'home';
+
+export type EffortRating = 'too_easy' | 'just_right' | 'too_hard';
+
 export type LoadType =
   | 'plates_added'
   | 'db_per_hand'
@@ -26,6 +30,7 @@ export interface ExerciseDef {
   loadType: LoadType;
   setupCues: string[];
   youtubeQuery: string;
+  homeCompatible?: boolean;
 }
 
 export interface SetPrescription {
@@ -113,14 +118,29 @@ export interface WorkoutExerciseLog {
   sets: LoggedSet[];
 }
 
+export interface GuidedStep {
+  stepId: string;
+  kind: 'warmup' | 'set';
+  exerciseIndex: number;
+  warmupIndex?: number;
+  setIndex?: number;
+  isBonus: boolean;
+  isSupersetRound?: boolean;
+  supersetRoundNum?: number;
+  supersetRoundsTotal?: number;
+  stationSwitchBefore?: boolean;
+}
+
 export interface ActiveWorkoutDraft {
   sessionId: string;
   phase: PhaseNumber;
   week: number;
   day: number;
+  location: WorkoutLocation;
   startedAt: number | null;
   exercises: WorkoutExerciseLog[];
   bonusExpanded: boolean;
+  bonusAccepted?: boolean;
   restEndMs?: number | null;
   restTotalSec?: number;
   restLabel?: string;
@@ -145,6 +165,7 @@ export interface CompletedSession {
   phase: PhaseNumber;
   week: number;
   day: number;
+  location?: WorkoutLocation;
   title: string;
   durationMin: number;
   sessionRpe: number;
@@ -165,6 +186,7 @@ export interface GppLogEntry {
   completedAt: number;
   phase: PhaseNumber;
   week: number;
+  location?: WorkoutLocation;
   prescriptionId: string;
   category: GppCategory;
   title: string;
@@ -201,6 +223,7 @@ export interface AppSettings {
 export interface AppState {
   version: number;
   updatedAt: number;
+  location: WorkoutLocation;
   cursor: ProgramCursor;
   activeDraft: ActiveWorkoutDraft | null;
   activeGppTimer: ActiveGppTimerState | null;

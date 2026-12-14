@@ -12,7 +12,7 @@
  *    - Execute as: Me
  *    - Who has access: Anyone
  *    (To update later: Deploy -> Manage deployments -> Edit -> New version.)
- * 6. Authorize, copy the Web App URL into the PWA's Program -> Sheets Sync & Backup,
+ * 6. Authorize, copy the Web App URL into the PWA's More -> Sync & Backup,
  *    paste the same SECRET_TOKEN, and tap Test Connection.
  */
 
@@ -69,6 +69,13 @@ function normalizeFlare24h(val) {
   if (upper === 'OK') return 'OK';
   if (upper === 'FLARED_24H' || upper === 'FLARED') return 'FLARED_24H';
   return null;
+}
+
+function normalizeLocation(val) {
+  if (typeof val === 'string' && val.trim().toLowerCase() === 'home') {
+    return 'Home';
+  }
+  return 'Gym';
 }
 
 function doPost(e) {
@@ -131,8 +138,70 @@ function getOrCreateSheet(ss, name, headers) {
     sheet.appendRow(headers);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
     sheet.setFrozenRows(1);
+    return sheet;
   }
+
+  // Migration-safe header check: if an existing sheet is empty, initialize headers;
+  // otherwise append any missing trailing headers (e.g. "Location") to the RIGHT
+  // of existing row-1 headers without ever shifting existing columns.
+  const lastRow = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (lastRow === 0 || lastCol === 0) {
+    sheet.appendRow(headers);
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  const existingHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const existingSet = {};
+  for (let i = 0; i < existingHeaders.length; i++) {
+    existingSet[String(existingHeaders[i]).trim().toLowerCase()] = true;
+  }
+
+  const missingHeaders = [];
+  for (let j = 0; j < headers.length; j++) {
+    const key = String(headers[j]).trim().toLowerCase();
+    if (!existingSet[key]) {
+      missingHeaders.push(headers[j]);
+    }
+  }
+
+  if (missingHeaders.length > 0) {
+    const appendRange = sheet.getRange(1, lastCol + 1, 1, missingHeaders.length);
+    appendRange.setValues([missingHeaders]);
+    appendRange.setFontWeight('bold');
+  }
+
   return sheet;
+}
+
+function getSheetHeaderInfo(sheet) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol < 1) {
+    return { width: 0, colsByLowerName: {} };
+  }
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  const colsByLowerName = {};
+  for (let i = 0; i < headers.length; i++) {
+    const key = String(headers[i]).trim().toLowerCase();
+    if (key && !Object.prototype.hasOwnProperty.call(colsByLowerName, key)) {
+      colsByLowerName[key] = i; // 0-based index
+    }
+  }
+  return { width: headers.length, colsByLowerName: colsByLowerName };
+}
+
+function buildRowFromHeaderInfo(headerInfo, valuesByHeader) {
+  const row = new Array(headerInfo.width).fill('');
+  for (const key in valuesByHeader) {
+    if (!Object.prototype.hasOwnProperty.call(valuesByHeader, key)) continue;
+    const colIdx = headerInfo.colsByLowerName[key.toLowerCase()];
+    if (colIdx !== undefined) {
+      row[colIdx] = valuesByHeader[key];
+    }
+  }
+  return row;
 }
 
 function findHeaderColumn(sheet, headerName) {
@@ -176,6 +245,7 @@ function handleSession(ss, s, rawWorkoutRows) {
 
   const sessionId = String(s.sessionId);
   const flareStatus = normalizeFlare24h(s.flare24h) || 'PENDING';
+  const sessionLocation = normalizeLocation(s.location);
 
   // 1. Independently check & append to Sessions (supports partial failure recovery)
   const sessionSheet = getOrCreateSheet(ss, 'Sessions', [
@@ -191,24 +261,28 @@ function handleSession(ss, s, rawWorkoutRows) {
     'FunctionOK',
     'Flare24h',
     'Notes',
+    'Location',
   ]);
 
   const sessionIdCol = findHeaderColumn(sessionSheet, 'SessionId');
   if (!columnContainsId(sessionSheet, sessionIdCol > 0 ? sessionIdCol : 2, sessionId)) {
-    sessionSheet.appendRow([
-      safeCell(s.timestamp),
-      safeCell(sessionId),
-      safeCell(s.phase),
-      safeCell(s.week),
-      safeCell(s.day),
-      safeCell(s.durationMin),
-      safeCell(s.sessionRpe),
-      safeCell(s.sessionAu),
-      safeCell(s.postPain),
-      safeCell(s.functionOk),
-      flareStatus,
-      safeCell(s.notes || ''),
-    ]);
+    const sessionHeaderInfo = getSheetHeaderInfo(sessionSheet);
+    const sessionRow = buildRowFromHeaderInfo(sessionHeaderInfo, {
+      Timestamp: safeCell(s.timestamp),
+      SessionId: safeCell(sessionId),
+      Phase: safeCell(s.phase),
+      Week: safeCell(s.week),
+      Day: safeCell(s.day),
+      DurationMin: safeCell(s.durationMin),
+      SessionRPE: safeCell(s.sessionRpe),
+      SessionAU: safeCell(s.sessionAu),
+      PostPain: safeCell(s.postPain),
+      FunctionOK: safeCell(s.functionOk),
+      Flare24h: flareStatus,
+      Notes: safeCell(s.notes || ''),
+      Location: sessionLocation,
+    });
+    sessionSheet.appendRow(sessionRow);
   }
 
   // 2. Independently check & append to Workout Log
@@ -229,36 +303,44 @@ function handleSession(ss, s, rawWorkoutRows) {
       'E1RM',
       'Tonnage',
       'PainFlag',
+      'Location',
     ]);
 
     const logSessionIdCol = findHeaderColumn(logSheet, 'SessionId');
     if (!columnContainsId(logSheet, logSessionIdCol > 0 ? logSessionIdCol : 2, sessionId)) {
+      const logHeaderInfo = getSheetHeaderInfo(logSheet);
       const rows = [];
       for (let i = 0; i < workoutRows.length; i++) {
         const r = workoutRows[i];
         if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
-        rows.push([
-          safeCell(r.timestamp),
-          safeCell(sessionId),
-          safeCell(r.phase),
-          safeCell(r.week),
-          safeCell(r.day),
-          safeCell(r.exercise),
-          safeCell(r.loadType),
-          safeCell(r.setNum),
-          safeCell(r.weightLbs),
-          safeCell(r.reps),
-          safeCell(r.targetRpe),
-          safeCell(r.actualRpe),
-          safeCell(r.e1rm),
-          safeCell(r.tonnage),
-          safeCell(r.painFlag),
-        ]);
+        const rowLocation = normalizeLocation(
+          r.location !== undefined ? r.location : sessionLocation
+        );
+        rows.push(
+          buildRowFromHeaderInfo(logHeaderInfo, {
+            Timestamp: safeCell(r.timestamp),
+            SessionId: safeCell(sessionId),
+            Phase: safeCell(r.phase),
+            Week: safeCell(r.week),
+            Day: safeCell(r.day),
+            Exercise: safeCell(r.exercise),
+            LoadType: safeCell(r.loadType),
+            SetNum: safeCell(r.setNum),
+            WeightLbs: safeCell(r.weightLbs),
+            Reps: safeCell(r.reps),
+            TargetRPE: safeCell(r.targetRpe),
+            ActualRPE: safeCell(r.actualRpe),
+            E1RM: safeCell(r.e1rm),
+            Tonnage: safeCell(r.tonnage),
+            PainFlag: safeCell(r.painFlag),
+            Location: rowLocation,
+          })
+        );
       }
 
-      if (rows.length > 0) {
+      if (rows.length > 0 && logHeaderInfo.width > 0) {
         logSheet
-          .getRange(logSheet.getLastRow() + 1, 1, rows.length, rows[0].length)
+          .getRange(logSheet.getLastRow() + 1, 1, rows.length, logHeaderInfo.width)
           .setValues(rows);
       }
     }

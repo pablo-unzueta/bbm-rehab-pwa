@@ -1,4 +1,10 @@
-import type { LoadType, LoggedSet, PhaseNumber, WarmupSetLog } from '../types';
+import type {
+  EffortRating,
+  LoadType,
+  LoggedSet,
+  PhaseNumber,
+  WarmupSetLog,
+} from '../types';
 
 /**
  * Exact BBM RPE Percentage Table from the spreadsheet's TABLES tab (RPE 6.5–10, 1–10 reps).
@@ -378,4 +384,67 @@ export function autoregulateRemainingSets(
 
 export function formatRpe(rpe: number): string {
   return Number.isInteger(rpe) ? `${rpe}` : rpe.toFixed(1);
+}
+
+/**
+ * Translates a numeric BBM RPE target into calm, plain-English effort copy for the guided UI.
+ */
+export function describeEffortPlainEnglish(rpe: number): {
+  label: string;
+  detail: string;
+} {
+  if (!Number.isFinite(rpe) || rpe <= 4.5) {
+    return {
+      label: 'Very Easy',
+      detail: 'Very light active motion — zero strain',
+    };
+  }
+  if (rpe <= 5.5) {
+    return {
+      label: 'Easy effort',
+      detail: 'Light, smooth reps — 5+ reps left in tank',
+    };
+  }
+  if (rpe <= 6.5) {
+    return {
+      label: 'Light–Moderate',
+      detail: 'Controlled effort — ~4 reps left in tank',
+    };
+  }
+  if (rpe <= 7.5) {
+    return {
+      label: 'Moderate (3 left)',
+      detail: 'Steady work — about 3 reps left in tank',
+    };
+  }
+  if (rpe <= 8.5) {
+    return {
+      label: 'Challenging (2 left)',
+      detail: 'Solid effort — about 2 reps left in tank',
+    };
+  }
+  return {
+    label: 'Hard (1 left)',
+    detail:
+      rpe >= 9.5
+        ? 'Near-maximal effort — 0–1 reps left'
+        : 'Heavy effort — about 1 rep left in tank',
+  };
+}
+
+/**
+ * Maps the 1-tap V2 effort rating ("Too Easy" / "Just Right" / "Too Hard")
+ * onto the exact BBM RPE scale (4..10 in 0.5 increments) so BBM autoregulation runs invisibly.
+ */
+export function effortToRpe(targetRpe: number, rating: EffortRating): number {
+  const safeTarget = Number.isFinite(targetRpe)
+    ? Math.max(4, Math.min(10, targetRpe))
+    : 6;
+  if (rating === 'just_right') {
+    return safeTarget;
+  }
+  if (rating === 'too_easy') {
+    return Math.max(4, Math.round((safeTarget - 1) * 2) / 2);
+  }
+  return Math.min(10, Math.round((safeTarget + 1.5) * 2) / 2);
 }

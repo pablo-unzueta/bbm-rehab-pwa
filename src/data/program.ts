@@ -1,4 +1,10 @@
-import type { DayPrescription, GppPrescription, PhaseNumber, SetPrescription } from '../types';
+import type {
+  DayPrescription,
+  GppPrescription,
+  PhaseNumber,
+  SetPrescription,
+  WorkoutLocation,
+} from '../types';
 
 export const PHASE_META: Record<
   PhaseNumber,
@@ -496,24 +502,475 @@ export const ALL_WORKOUT_DAYS: DayPrescription[] = [
   ...buildPhase3Week(12),
 ];
 
+function buildHomePhase1Week(week: number): DayPrescription[] {
+  const rest = PHASE_META[1].defaultRestSec;
+  const minRest = PHASE_META[1].minRestSec;
+
+  return [
+    {
+      week,
+      day: 1,
+      phase: 1,
+      title: 'Box Squat · DB Bench · Floor',
+      estimatedMinutes: 25,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p1_squat',
+          label: 'Station 1 · Knee-Dominant',
+          defaultExerciseId: 'plyo_box_squat_bw',
+          movementClass: 'squat',
+          sets: sets(15, [4, 5, 6]),
+        },
+        {
+          slotId: 'p1_press',
+          label: 'Station 2 · Horizontal Press',
+          defaultExerciseId: 'db_flat_bench',
+          movementClass: 'horizontal_press',
+          sets: sets(15, [4, 5, 6]),
+        },
+        {
+          slotId: 'p1_d1_flex',
+          label: 'Floor Superset A · Flexion',
+          defaultExerciseId: 'crunch',
+          movementClass: 'spinal_flexion',
+          sets: sets(15, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d1_ext',
+        },
+        {
+          slotId: 'p1_d1_ext',
+          label: 'Floor Superset B · Extension',
+          defaultExerciseId: 'superman',
+          movementClass: 'spinal_extension',
+          sets: sets(15, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d1_flex',
+        },
+        {
+          slotId: 'p1_hinge',
+          label: 'Bonus (If Time Remains) · Back Ext',
+          defaultExerciseId: 'back_ext_45_bw',
+          movementClass: 'hinge',
+          sets: sets(15, [4, 5, 6]),
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 2,
+      phase: 1,
+      title: 'Back Ext · DB Bench · Floor',
+      estimatedMinutes: 25,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p1_hinge',
+          label: 'Station 1 · Hip-Hinge',
+          defaultExerciseId: 'back_ext_45_bw',
+          movementClass: 'hinge',
+          sets: sets(12, [4, 5, 6]),
+        },
+        {
+          slotId: 'p1_press',
+          label: 'Station 2 · Horizontal Press',
+          defaultExerciseId: 'db_flat_bench',
+          movementClass: 'horizontal_press',
+          sets: sets(12, [4, 5, 6]),
+        },
+        {
+          slotId: 'p1_d2_flex',
+          label: 'Floor Superset A · Flexion',
+          defaultExerciseId: 'ab_mat_situp',
+          movementClass: 'spinal_flexion',
+          sets: sets(12, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d2_ext',
+        },
+        {
+          slotId: 'p1_d2_ext',
+          label: 'Floor Superset B · Extension',
+          defaultExerciseId: 'sphinx_cobra',
+          movementClass: 'spinal_extension',
+          sets: sets(12, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d2_flex',
+        },
+        {
+          slotId: 'p1_squat',
+          label: 'Bonus (If Time Remains) · Box Squat',
+          defaultExerciseId: 'plyo_box_squat_bw',
+          movementClass: 'squat',
+          sets: sets(12, [4, 5, 6]),
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 3,
+      phase: 1,
+      title: 'Box Squat · Back Ext · Floor',
+      estimatedMinutes: 26,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p1_squat',
+          label: 'Station 1 · Knee-Dominant',
+          defaultExerciseId: 'plyo_box_squat_bw',
+          movementClass: 'squat',
+          sets: sets(10, [4, 5, 6, 7]),
+        },
+        {
+          slotId: 'p1_hinge',
+          label: 'Station 2 · Hip-Hinge',
+          defaultExerciseId: 'back_ext_45_bw',
+          movementClass: 'hinge',
+          sets: sets(10, [4, 5, 6, 7]),
+        },
+        {
+          slotId: 'p1_d3_flex',
+          label: 'Floor Superset A · Flexion',
+          defaultExerciseId: 'crunch',
+          movementClass: 'spinal_flexion',
+          sets: sets(10, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d3_ext',
+        },
+        {
+          slotId: 'p1_d3_ext',
+          label: 'Floor Superset B · Glute Bridge',
+          defaultExerciseId: 'bench_glute_bridge',
+          movementClass: 'hinge',
+          sets: sets(10, [4, 5, 6]),
+          isSupersetPair: true,
+          pairedSlotId: 'p1_d3_flex',
+        },
+        {
+          slotId: 'p1_press',
+          label: 'Bonus (If Time Remains) · DB Bench',
+          defaultExerciseId: 'db_flat_bench',
+          movementClass: 'horizontal_press',
+          sets: sets(10, [4, 5, 6, 7]),
+          isBonus: true,
+        },
+      ],
+    },
+  ];
+}
+
+function buildHomePhase2Week(week: number): DayPrescription[] {
+  const rest = PHASE_META[2].defaultRestSec;
+  const minRest = PHASE_META[2].minRestSec;
+
+  const scheme =
+    week === 4
+      ? sets(10, [4, 5, 6, 7])
+      : week <= 6
+      ? sets(8, [5, 6, 7, 7])
+      : sets(8, [5, 6, 7, 8]);
+
+  const bonusScheme = week === 4 ? sets(10, [5, 6, 7]) : sets(8, [6, 7, 7]);
+
+  return [
+    {
+      week,
+      day: 1,
+      phase: 2,
+      title: 'Goblet Box Squat · DB OHP',
+      estimatedMinutes: 26,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p2_primary_squat',
+          label: 'Station 1 · Primary Lower',
+          defaultExerciseId: 'goblet_box_squat',
+          movementClass: 'squat',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_primary_vpress',
+          label: 'Station 2 · Primary Vertical Press',
+          defaultExerciseId: 'db_seated_ohp',
+          movementClass: 'vertical_press',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_d1_bonus_ext',
+          label: 'Bonus (If Time Remains) · Back Ext',
+          defaultExerciseId: 'back_ext_45_bw',
+          movementClass: 'hinge',
+          sets: bonusScheme,
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 2,
+      phase: 2,
+      title: 'DB Flat Bench · DB Incline',
+      estimatedMinutes: 26,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p2_primary_hpress',
+          label: 'Station 1 · Primary Horizontal Press',
+          defaultExerciseId: 'db_flat_bench',
+          movementClass: 'horizontal_press',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_supp_press',
+          label: 'Station 2 · Secondary Incline Press',
+          defaultExerciseId: 'db_incline_15',
+          movementClass: 'horizontal_press',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_d2_bonus_core',
+          label: 'Bonus (If Time Remains) · Trunk',
+          defaultExerciseId: 'ab_mat_situp',
+          movementClass: 'spinal_flexion',
+          sets: bonusScheme,
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 3,
+      phase: 2,
+      title: 'Weighted Back Ext · DB High-Incline',
+      estimatedMinutes: 26,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p2_primary_hinge',
+          label: 'Station 1 · Primary Hip-Hinge',
+          defaultExerciseId: 'back_ext_45_weighted',
+          movementClass: 'hinge',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_supp_vpress',
+          label: 'Station 2 · High-Incline Press',
+          defaultExerciseId: 'db_high_incline',
+          movementClass: 'vertical_press',
+          sets: scheme,
+        },
+        {
+          slotId: 'p2_supp_squat',
+          label: 'Bonus (If Time Remains) · Single-Leg',
+          defaultExerciseId: 'plyo_box_step_up',
+          movementClass: 'squat',
+          sets: bonusScheme,
+          isBonus: true,
+        },
+      ],
+    },
+  ];
+}
+
+function buildHomePhase3Week(week: number): DayPrescription[] {
+  const rest = PHASE_META[3].defaultRestSec;
+  const minRest = PHASE_META[3].minRestSec;
+
+  const isLate = week >= 11;
+  const mainFive = sets(5, [6, 7, 8, 8]);
+  const singleTopFive = week <= 10 ? sets(5, [5, 6, 7, 8]) : sets(5, [6, 7, 8, 8]);
+  const squatFive = week === 10 ? sets(5, [5, 6, 7, 8]) : sets(5, [6, 7, 8, 8]);
+  const eights = sets(8, [6, 7, 8, 8]);
+  const sixOrEight = isLate ? sets(6, [6, 7, 8, 8]) : sets(8, [6, 7, 8, 8]);
+  const bonusEights = sets(8, [6, 7, 8]);
+
+  return [
+    {
+      week,
+      day: 1,
+      phase: 3,
+      title: 'Goblet Box Squat · DB OHP',
+      estimatedMinutes: 27,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p3_primary_squat',
+          label: 'Station 1 · Primary Lower',
+          defaultExerciseId: 'goblet_box_squat',
+          movementClass: 'squat',
+          sets: squatFive,
+        },
+        {
+          slotId: 'p3_primary_vpress',
+          label: 'Station 2 · Primary Vertical Press',
+          defaultExerciseId: 'db_seated_ohp',
+          movementClass: 'vertical_press',
+          sets: mainFive,
+        },
+        {
+          slotId: 'p3_assist_press2',
+          label: 'Bonus (If Time Remains) · DB Incline',
+          defaultExerciseId: 'db_incline_15',
+          movementClass: 'horizontal_press',
+          sets: bonusEights,
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 2,
+      phase: 3,
+      title: 'DB Flat Bench · Back Extension',
+      estimatedMinutes: 27,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p3_primary_hpress',
+          label: 'Station 1 · Primary Horizontal Press',
+          defaultExerciseId: 'db_flat_bench',
+          movementClass: 'horizontal_press',
+          sets: mainFive,
+        },
+        {
+          slotId: 'p3_supp_hinge',
+          label: 'Station 2 · Posterior Chain',
+          defaultExerciseId: 'back_ext_45_weighted',
+          movementClass: 'hinge',
+          sets: eights,
+        },
+        {
+          slotId: 'p3_assist_lower',
+          label: 'Bonus (If Time Remains) · Glute Bridge',
+          defaultExerciseId: 'bench_glute_bridge',
+          movementClass: 'hinge',
+          sets: bonusEights,
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 3,
+      phase: 3,
+      title: 'Bench Glute Bridge · DB Incline',
+      estimatedMinutes: 27,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p3_primary_hinge',
+          label: 'Station 1 · Primary Hip-Hinge',
+          defaultExerciseId: 'bench_glute_bridge',
+          movementClass: 'hinge',
+          sets: singleTopFive,
+        },
+        {
+          slotId: 'p3_supp_bench1',
+          label: 'Station 2 · Secondary Bench',
+          defaultExerciseId: 'db_incline_15',
+          movementClass: 'horizontal_press',
+          sets: sixOrEight,
+        },
+        {
+          slotId: 'p3_assist_press1',
+          label: 'Bonus (If Time Remains) · Push-Up',
+          defaultExerciseId: 'incline_pushup',
+          movementClass: 'horizontal_press',
+          sets: bonusEights,
+          isBonus: true,
+        },
+      ],
+    },
+    {
+      week,
+      day: 4,
+      phase: 3,
+      title: 'Plyo Step-Up · DB High-Incline',
+      estimatedMinutes: 27,
+      defaultRestSec: rest,
+      minRestSec: minRest,
+      slots: [
+        {
+          slotId: 'p3_supp_squat',
+          label: 'Station 1 · Supplemental Lower',
+          defaultExerciseId: 'plyo_box_step_up',
+          movementClass: 'squat',
+          sets: sixOrEight,
+        },
+        {
+          slotId: 'p3_supp_vpress',
+          label: 'Station 2 · High-Incline Press',
+          defaultExerciseId: 'db_high_incline',
+          movementClass: 'vertical_press',
+          sets: sixOrEight,
+        },
+        {
+          slotId: 'p3_assist_pull',
+          label: 'Bonus (If Time Remains) · Upper Back',
+          defaultExerciseId: 'db_row_supported',
+          movementClass: 'upper_back',
+          sets: bonusEights,
+          isBonus: true,
+        },
+      ],
+    },
+  ];
+}
+
+export const ALL_HOME_WORKOUT_DAYS: DayPrescription[] = [
+  ...buildHomePhase1Week(1),
+  ...buildHomePhase1Week(2),
+  ...buildHomePhase1Week(3),
+  ...buildHomePhase2Week(4),
+  ...buildHomePhase2Week(5),
+  ...buildHomePhase2Week(6),
+  ...buildHomePhase2Week(7),
+  ...buildHomePhase2Week(8),
+  ...buildHomePhase3Week(9),
+  ...buildHomePhase3Week(10),
+  ...buildHomePhase3Week(11),
+  ...buildHomePhase3Week(12),
+];
+
 export function getPhaseForWeek(week: number): PhaseNumber {
   if (week <= 3) return 1;
   if (week <= 8) return 2;
   return 3;
 }
 
-export function getDaysInWeek(week: number): DayPrescription[] {
-  return ALL_WORKOUT_DAYS.filter((d) => d.week === week);
+export function getDaysInWeek(
+  week: number,
+  location: WorkoutLocation = 'gym'
+): DayPrescription[] {
+  const source = location === 'home' ? ALL_HOME_WORKOUT_DAYS : ALL_WORKOUT_DAYS;
+  return source.filter((d) => d.week === week);
 }
 
-export function getDayPrescription(week: number, day: number): DayPrescription {
-  return (
-    ALL_WORKOUT_DAYS.find((d) => d.week === week && d.day === day) || ALL_WORKOUT_DAYS[0]
-  );
+export function getDayPrescription(
+  week: number,
+  day: number,
+  location: WorkoutLocation = 'gym'
+): DayPrescription {
+  const source = location === 'home' ? ALL_HOME_WORKOUT_DAYS : ALL_WORKOUT_DAYS;
+  return source.find((d) => d.week === week && d.day === day) || source[0];
 }
 
-export function getGppForWeek(week: number): GppPrescription[] {
+export function getGppForWeek(
+  week: number,
+  location: WorkoutLocation = 'gym'
+): GppPrescription[] {
   const phase = getPhaseForWeek(week);
+  const isHome = location === 'home';
 
   if (phase === 1) {
     return [
@@ -521,8 +978,9 @@ export function getGppForWeek(week: number): GppPrescription[] {
         id: 'p1_liss',
         category: 'liss',
         title: 'LISS Conditioning',
-        description:
-          '20 min steady-state cardio @ RPE 6–7 (conversational pace: incline walk, bike, elliptical, or rower). 1–2×/wk.',
+        description: isHome
+          ? '20 min steady-state cardio @ RPE 6–7 (conversational pace: brisk outdoor walk or steady plyo box step-ups). 1–2×/wk.'
+          : '20 min steady-state cardio @ RPE 6–7 (conversational pace: incline walk, bike, elliptical, or rower). 1–2×/wk.',
         targetPerWeek: 2,
         durationMin: 20,
         timerMode: 'liss',
@@ -539,8 +997,9 @@ export function getGppForWeek(week: number): GppPrescription[] {
         id: 'p2_liss',
         category: 'liss',
         title: 'LISS Conditioning',
-        description:
-          '25 min steady-state cardio @ RPE 6–7 (HR 60–70% max). Fits easily inside 30 min on non-lifting days.',
+        description: isHome
+          ? '25 min steady-state cardio @ RPE 6–7 (brisk outdoor walk or steady plyo box step-ups). Fits easily inside 30 min on non-lifting days.'
+          : '25 min steady-state cardio @ RPE 6–7 (HR 60–70% max). Fits easily inside 30 min on non-lifting days.',
         targetPerWeek: 2,
         durationMin: 25,
         timerMode: 'liss',
@@ -555,12 +1014,14 @@ export function getGppForWeek(week: number): GppPrescription[] {
         durationMin: 6,
         timerMode: 'sets',
         rpeTarget: rpeText,
-        suggestedExercises: [
-          'Lat Pulldown',
-          'Chest-Supported Machine Row',
-          'Seated Cable Row',
-          'Assisted Pull-Up Machine',
-        ],
+        suggestedExercises: isHome
+          ? ['1-Arm DB Row (Bench Supported)', 'Chest-Supported Incline DB Row']
+          : [
+              'Lat Pulldown',
+              'Chest-Supported Machine Row',
+              'Seated Cable Row',
+              'Assisted Pull-Up Machine',
+            ],
       },
     ];
   }
@@ -572,7 +1033,9 @@ export function getGppForWeek(week: number): GppPrescription[] {
       id: 'p3_liss',
       category: 'liss',
       title: 'LISS Conditioning',
-      description: '25 min steady-state cardio @ RPE 6–7 (bike, incline walk, elliptical).',
+      description: isHome
+        ? '25 min steady-state cardio @ RPE 6–7 (brisk outdoor walk, hill walk, or steady plyo box step-ups).'
+        : '25 min steady-state cardio @ RPE 6–7 (bike, incline walk, elliptical).',
       targetPerWeek: 1,
       durationMin: 25,
       timerMode: 'liss',
@@ -582,8 +1045,9 @@ export function getGppForWeek(week: number): GppPrescription[] {
       id: 'p3_hiit',
       category: 'hiit',
       title: 'Express HIIT Intervals',
-      description:
-        '4-min easy warm-up + 16-min intervals (8 rounds × 20s sprint @ RPE 9–10 / 100s easy) on bike or rower. 20 min total.',
+      description: isHome
+        ? '4-min easy warm-up + 16-min intervals (8 rounds × 20s brisk effort @ RPE 9–10 / 100s easy) via plyo box step-up intervals or uphill walk/jog. 20 min total.'
+        : '4-min easy warm-up + 16-min intervals (8 rounds × 20s sprint @ RPE 9–10 / 100s easy) on bike or rower. 20 min total.',
       targetPerWeek: 1,
       durationMin: 20,
       timerMode: 'hiit',
@@ -605,19 +1069,24 @@ export function getGppForWeek(week: number): GppPrescription[] {
       durationMin: 6,
       timerMode: 'amrap',
       rpeTarget: 'RPE 7–8',
-      suggestedExercises: ['Seated Cable Row', 'Lat Pulldown', 'Chest-Supported Row'],
+      suggestedExercises: isHome
+        ? ['1-Arm DB Row (Bench Supported)', 'Chest-Supported Incline DB Row']
+        : ['Seated Cable Row', 'Lat Pulldown', 'Chest-Supported Row'],
     },
     {
       id: 'p3_trunk',
       category: 'trunk',
       title: '6-Min Trunk AMRAP',
-      description:
-        'Predominantly isometric or controlled core work for 6 minutes (planks, seated ab machine, cable crunch).',
+      description: isHome
+        ? 'Predominantly isometric or controlled core work for 6 minutes (planks, crunches, Ab Mat sit-ups).'
+        : 'Predominantly isometric or controlled core work for 6 minutes (planks, seated ab machine, cable crunch).',
       targetPerWeek: late ? 2 : 1,
       durationMin: 6,
       timerMode: 'amrap',
       rpeTarget: 'RPE 7–8',
-      suggestedExercises: ['Plank', 'Seated Ab Crunch Machine', 'Cable Crunch'],
+      suggestedExercises: isHome
+        ? ['Plank', 'Crunch', 'Ab Mat Sit-Up (Lumbar Support)']
+        : ['Plank', 'Seated Ab Crunch Machine', 'Cable Crunch'],
     },
     {
       id: 'p3_arms',
@@ -629,7 +1098,9 @@ export function getGppForWeek(week: number): GppPrescription[] {
       durationMin: 6,
       timerMode: 'amrap',
       rpeTarget: 'RPE 7–8',
-      suggestedExercises: ['DB Biceps Curl ↔ Cable Triceps Pressdown'],
+      suggestedExercises: isHome
+        ? ['DB Curl ↔ DB Overhead Triceps Extension']
+        : ['DB Biceps Curl ↔ Cable Triceps Pressdown'],
     },
   ];
 }

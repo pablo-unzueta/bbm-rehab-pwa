@@ -15,6 +15,7 @@ import type {
   SyncQueueItem,
   WarmupSetLog,
   WorkoutExerciseLog,
+  WorkoutLocation,
 } from '../types';
 import { LOAD_TYPE_LABELS } from '../data/exercises';
 
@@ -65,6 +66,7 @@ export function createInitialState(): AppState {
   return {
     version: 1,
     updatedAt: 0,
+    location: 'gym',
     cursor: {
       week: 1,
       day: 1,
@@ -122,6 +124,13 @@ function asString(val: unknown, fallback = ''): string {
 
 function asBool(val: unknown, fallback: boolean): boolean {
   return typeof val === 'boolean' ? val : fallback;
+}
+
+function sanitizeLocation(val: unknown): WorkoutLocation {
+  if (typeof val === 'string' && val.trim().toLowerCase() === 'home') {
+    return 'home';
+  }
+  return 'gym';
 }
 
 function sanitizePhase(val: unknown, week: number): PhaseNumber {
@@ -306,6 +315,7 @@ function sanitizeCompletedSession(raw: unknown): CompletedSession | null {
     phase,
     week,
     day,
+    location: sanitizeLocation(raw.location),
     title: asString(raw.title).trim() || `Week ${week} · Day ${day}`,
     durationMin,
     sessionRpe,
@@ -366,6 +376,9 @@ function sanitizeGppLogEntry(raw: unknown): GppLogEntry | null {
     notes: asString(raw.notes, ''),
   };
 
+  if (raw.location !== undefined) {
+    entry.location = sanitizeLocation(raw.location);
+  }
   if (
     typeof raw.totalReps === 'number' &&
     Number.isFinite(raw.totalReps) &&
@@ -409,10 +422,15 @@ function sanitizeActiveWorkoutDraft(raw: unknown): ActiveWorkoutDraft | null {
     phase,
     week,
     day,
+    location: sanitizeLocation(raw.location),
     startedAt,
     exercises,
     bonusExpanded: asBool(raw.bonusExpanded, false),
   };
+
+  if (typeof raw.bonusAccepted === 'boolean') {
+    draft.bonusAccepted = raw.bonusAccepted;
+  }
 
   if (raw.restEndMs === null) {
     draft.restEndMs = null;
@@ -500,7 +518,7 @@ function sanitizeExerciseDef(raw: unknown): ExerciseDef | null {
     ? raw.setupCues.filter((c): c is string => typeof c === 'string')
     : [];
 
-  return {
+  const def: ExerciseDef = {
     id,
     name,
     movementClass: raw.movementClass as MovementClass,
@@ -509,6 +527,10 @@ function sanitizeExerciseDef(raw: unknown): ExerciseDef | null {
     setupCues,
     youtubeQuery: asString(raw.youtubeQuery).trim() || name,
   };
+  if (typeof raw.homeCompatible === 'boolean') {
+    def.homeCompatible = raw.homeCompatible;
+  }
+  return def;
 }
 
 function sanitizeCursor(raw: unknown): ProgramCursor {
@@ -568,6 +590,7 @@ export function sanitizeAppState(raw: unknown): AppState {
   return {
     version,
     updatedAt,
+    location: sanitizeLocation(raw.location),
     cursor: sanitizeCursor(raw.cursor),
     activeDraft: sanitizeActiveWorkoutDraft(raw.activeDraft),
     activeGppTimer: sanitizeActiveGppTimer(raw.activeGppTimer),
@@ -813,6 +836,7 @@ export function buildWorkoutCsv(state: AppState): string {
     'FunctionOK',
     'Flare24h',
     'Notes',
+    'Location',
   ];
 
   const rows: string[] = [header.join(',')];
@@ -821,6 +845,7 @@ export function buildWorkoutCsv(state: AppState): string {
     const ts = Number.isFinite(s.completedAt)
       ? new Date(s.completedAt).toISOString()
       : '';
+    const locationLabel = s.location === 'home' ? 'Home' : 'Gym';
     for (const ex of s.exercises) {
       for (const set of ex.sets) {
         if (!set.completed) continue;
@@ -853,6 +878,7 @@ export function buildWorkoutCsv(state: AppState): string {
             s.functionOk ? 'YES' : 'LIMITED',
             s.flare24h,
             s.notes,
+            locationLabel,
           ]
             .map(csvEscape)
             .join(',')

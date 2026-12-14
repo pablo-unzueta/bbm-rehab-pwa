@@ -1,4 +1,4 @@
-import type { ExerciseDef, LoadType, MovementClass } from '../types';
+import type { ExerciseDef, LoadType, MovementClass, WorkoutLocation } from '../types';
 
 export const LOAD_TYPE_LABELS: Record<LoadType, { short: string; hint: string }> = {
   plates_added: {
@@ -40,11 +40,26 @@ export const MOVEMENT_CLASS_LABELS: Record<MovementClass, string> = {
 export const BUILTIN_EXERCISES: ExerciseDef[] = [
   // === KNEE-DOMINANT / SQUAT LADDER (least -> greatest threat) ===
   {
-    id: 'bw_squat',
-    name: 'Bodyweight Squat',
+    id: 'plyo_box_squat_bw',
+    name: 'Plyo Box Squat (BW)',
     movementClass: 'squat',
     threatRank: 1,
     loadType: 'bw',
+    homeCompatible: true,
+    setupCues: [
+      'Stand in front of a sturdy plyo box (knee-height or slightly higher for less back flexion) with feet shoulder-width.',
+      'Reach arms forward, sit hips back to tap the box lightly without plopping or bouncing.',
+      'Pause 1 count with a braced trunk, then stand smoothly through mid-foot.',
+    ],
+    youtubeQuery: 'bodyweight box squat proper form low back friendly',
+  },
+  {
+    id: 'bw_squat',
+    name: 'Bodyweight Squat',
+    movementClass: 'squat',
+    threatRank: 2,
+    loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Feet shoulder-width, toes turned slightly out; reach arms forward for balance.',
       'Sit hips down to a pain-free depth without rushing the bottom.',
@@ -56,7 +71,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'leg_extension',
     name: 'Seated Leg Extension',
     movementClass: 'squat',
-    threatRank: 2,
+    threatRank: 3,
     loadType: 'stack',
     setupCues: [
       'Align knee joint with the machine pivot; shin pad rests just above ankles.',
@@ -69,7 +84,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'horiz_leg_press',
     name: 'Horizontal / Seated Leg Press',
     movementClass: 'squat',
-    threatRank: 3,
+    threatRank: 4,
     loadType: 'stack',
     setupCues: [
       'Set seat so knees start around 90° without your tailbone peeling off the pad.',
@@ -82,7 +97,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'leg_press_45',
     name: '45° Leg Press',
     movementClass: 'squat',
-    threatRank: 4,
+    threatRank: 5,
     loadType: 'plates_added',
     setupCues: [
       'Keep your tailbone and low back glued flat to the pad for the entire rep.',
@@ -95,7 +110,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'single_leg_press',
     name: 'Single-Leg Leg Press',
     movementClass: 'squat',
-    threatRank: 5,
+    threatRank: 6,
     loadType: 'plates_added',
     setupCues: [
       'Start much lighter than two-leg press; set non-working foot safely on floor or frame.',
@@ -105,17 +120,60 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     youtubeQuery: 'single leg press machine proper form',
   },
   {
+    id: 'goblet_box_squat',
+    name: 'Goblet Box Squat (1 DB)',
+    movementClass: 'squat',
+    threatRank: 7,
+    loadType: 'bw_plus',
+    homeCompatible: true,
+    setupCues: [
+      'Hold 1 dumbbell vertically tight against your chest (enter 1 DB weight, or 0 for bodyweight).',
+      'Sit hips back under control (2s) until glutes gently tap the plyo box—never bounce or round low back.',
+      'Keep chest tall and elbows tucked as you drive smoothly back to standing.',
+    ],
+    youtubeQuery: 'goblet box squat dumbbell proper form neutral spine',
+  },
+  {
     id: 'bw_split_squat',
     name: 'Bodyweight Split Squat',
     movementClass: 'squat',
-    threatRank: 6,
+    threatRank: 8,
     loadType: 'bw_plus',
+    homeCompatible: true,
     setupCues: [
       'Take a comfortable split stance holding a rack/wall for light balance if needed.',
       'Drop back knee smoothly toward the floor while keeping torso tall and braced.',
       'Drive through front mid-foot; do equal reps per side.',
     ],
     youtubeQuery: 'bodyweight split squat proper form tutorial',
+  },
+  {
+    id: 'plyo_box_step_up',
+    name: 'Plyo Box Step-Up',
+    movementClass: 'squat',
+    threatRank: 9,
+    loadType: 'bw_plus',
+    homeCompatible: true,
+    setupCues: [
+      'Use a knee-or-lower box height (12–16 in) and hold optional dumbbells at your sides (enter added load or 0).',
+      'Plant whole top foot flat on the box, lean torso slightly forward, and drive up without pushing off the back foot.',
+      'Lower back down smoothly for 2 seconds; complete equal reps per leg.',
+    ],
+    youtubeQuery: 'dumbbell box step up proper form knee and back safe',
+  },
+  {
+    id: 'bench_split_squat',
+    name: 'Bench Split Squat',
+    movementClass: 'squat',
+    threatRank: 10,
+    loadType: 'bw_plus',
+    homeCompatible: true,
+    setupCues: [
+      'Rest back laces/toes on a flat bench behind you; keep front shin mostly vertical with a slight forward torso lean.',
+      'Hold optional dumbbells at your sides (enter added load or 0 for BW) and brace abs to prevent low-back arching.',
+      'Lower back knee smoothly toward a pad/floor (2s), drive through front mid-foot; do equal reps per side.',
+    ],
+    youtubeQuery: 'rear foot elevated split squat bench proper form',
   },
 
   // === HIP-HINGE / POSTERIOR-CHAIN LADDER (least -> greatest threat) ===
@@ -125,6 +183,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'hinge',
     threatRank: 1,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Stand tall with soft knees and hands sliding down the front of your thighs.',
       'Push hips straight back toward the wall behind you until you feel a light hamstring stretch.',
@@ -185,10 +244,24 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     youtubeQuery: 'cable pull through exercise proper form hip hinge',
   },
   {
+    id: 'bench_glute_bridge',
+    name: 'Bench Glute Bridge / Hip Thrust',
+    movementClass: 'hinge',
+    threatRank: 6,
+    loadType: 'bw_plus',
+    homeCompatible: true,
+    setupCues: [
+      'Rest lower shoulder blades across a flat bench with feet planted so shins are vertical at the top.',
+      'For added load, rest 1 dumbbell across your hip crease over a folded towel (enter DB weight or 0 for BW).',
+      'Keep chin tucked and ribs stacked over pelvis—squeeze glutes to lockout without over-arching low back.',
+    ],
+    youtubeQuery: 'dumbbell bench hip thrust glute bridge proper form',
+  },
+  {
     id: 'hip_thrust_machine',
     name: 'Hip Thrust / Glute Drive Machine',
     movementClass: 'hinge',
-    threatRank: 6,
+    threatRank: 7,
     loadType: 'plates_added',
     setupCues: [
       'Upper back rests across the pad, lap belt snug across hip crease, shins vertical at top.',
@@ -201,8 +274,9 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'back_ext_45_bw',
     name: '45° Back Extension (BW)',
     movementClass: 'hinge',
-    threatRank: 7,
+    threatRank: 8,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Set thigh pad just below your hip crease so you can hinge freely from the hips.',
       'Cross arms over chest, lower torso smoothly with control, then rise to a straight line.',
@@ -214,8 +288,9 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     id: 'back_ext_45_weighted',
     name: '45° Back Extension (Weighted)',
     movementClass: 'hinge',
-    threatRank: 8,
+    threatRank: 9,
     loadType: 'bw_plus',
+    homeCompatible: true,
     setupCues: [
       'Set pad just below hip crease; hug a weight plate or single DB tight against chest.',
       'Log the added plate/DB weight (0 for BW). Lower with a smooth 2-second tempo.',
@@ -231,6 +306,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'horizontal_press',
     threatRank: 1,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Place hands on a sturdy bench (easier) or floor, slightly wider than shoulders.',
       'Brace abs and glutes so hips stay level—avoid letting low back sag.',
@@ -283,6 +359,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'horizontal_press',
     threatRank: 5,
     loadType: 'db_per_hand',
+    homeCompatible: true,
     setupCues: [
       'Log the weight of 1 dumbbell. Kick DBs up with thighs as you lie back smoothly.',
       'Plant feet flat (or on low footrests if back prefers flat lumbar); neutral arch.',
@@ -296,6 +373,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'horizontal_press',
     threatRank: 6,
     loadType: 'db_per_hand',
+    homeCompatible: true,
     setupCues: [
       'Set adjustable bench to the lowest incline notch (~15–30°); log 1 dumbbell weight.',
       'Keep glutes and upper back flat on the pad, feet planted firmly.',
@@ -350,6 +428,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'vertical_press',
     threatRank: 3,
     loadType: 'db_per_hand',
+    homeCompatible: true,
     setupCues: [
       'Set bench nearly upright (~75–85°) with full back support; log 1 dumbbell weight.',
       'Keep elbows slightly forward of your torso (scapular plane) to protect shoulders.',
@@ -363,6 +442,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'vertical_press',
     threatRank: 4,
     loadType: 'db_per_hand',
+    homeCompatible: true,
     setupCues: [
       'Set bench to ~45–60° incline; log weight of 1 dumbbell.',
       'Keep tailbone and upper back firmly against the bench throughout each rep.',
@@ -430,6 +510,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'upper_back',
     threatRank: 5,
     loadType: 'db_per_hand',
+    homeCompatible: true,
     setupCues: [
       'Support one hand and same-side knee firmly on a flat bench to offload your low back.',
       'Keep spine level; pull dumbbell smoothly back toward your hip pocket.',
@@ -445,6 +526,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_flexion',
     threatRank: 1,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Lie on floor/mat with knees bent, feet flat, hands across chest or lightly behind ears.',
       'Gently curl shoulder blades off the mat while exhaling—smooth, controlled motion.',
@@ -458,6 +540,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_flexion',
     threatRank: 2,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Place a rolled towel or AbMat under your lower back curve, knees bent or butterfly.',
       'Curl smoothly up through your trunk to seated, then roll back down under control.',
@@ -497,6 +580,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_flexion',
     threatRank: 5,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Lie flat with knees bent and feet flat on mat.',
       'Roll smoothly up to seated without jerking; control the descent vertebra by vertebra.',
@@ -512,6 +596,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_extension',
     threatRank: 1,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Lie face down; prop gently onto elbows (Sphinx) or press softly through hands (Cobra).',
       'Keep hips relaxed on the mat and move smoothly into gentle, comfortable extension.',
@@ -525,6 +610,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_extension',
     threatRank: 2,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Lie face down with arms extended forward (or elbows bent in a "W" if shoulders prefer).',
       'Gently lift chest and legs a few inches off the floor, squeeze glutes & back for 1s.',
@@ -551,6 +637,7 @@ export const BUILTIN_EXERCISES: ExerciseDef[] = [
     movementClass: 'spinal_extension',
     threatRank: 4,
     loadType: 'bw',
+    homeCompatible: true,
     setupCues: [
       'Pad sits just below hip crease so hips hinge smoothly.',
       'Lower gently and rise to a neutral straight body line (do not over-arch).',
@@ -586,9 +673,18 @@ export function getExerciseById(
 
 export function getThreatLadder(
   movementClass: MovementClass,
-  customExercises: ExerciseDef[] = []
+  customExercises: ExerciseDef[] = [],
+  location?: WorkoutLocation
 ): ExerciseDef[] {
+  const customIds = new Set(customExercises.map((e) => e.id));
   return getAllExercises(customExercises)
-    .filter((e) => e.movementClass === movementClass)
+    .filter((e) => {
+      if (e.movementClass !== movementClass) return false;
+      if (location === 'home') {
+        if (customIds.has(e.id)) return e.homeCompatible !== false;
+        return Boolean(e.homeCompatible);
+      }
+      return true;
+    })
     .sort((a, b) => a.threatRank - b.threatRank);
 }

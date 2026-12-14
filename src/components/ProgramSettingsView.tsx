@@ -7,10 +7,12 @@ import {
   Cloud,
   Copy,
   Download,
+  Dumbbell,
   ExternalLink,
   Eye,
   EyeOff,
   HelpCircle,
+  Home,
   Play,
   RefreshCw,
   Save,
@@ -20,7 +22,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { AppSettings, AppState, PhaseNumber } from '../types';
+import type { AppSettings, AppState, PhaseNumber, WorkoutLocation } from '../types';
 import {
   BBM_ASSESSMENT_LINKS,
   BBM_RED_FLAGS,
@@ -36,7 +38,7 @@ import {
 } from '../utils/storage';
 import { RpeGuideSheet } from './WorkoutSheets';
 
-interface ProgramSettingsViewProps {
+export interface ProgramSettingsViewProps {
   state: AppState;
   isOnline: boolean;
   syncing: boolean;
@@ -92,6 +94,8 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
+  const location: WorkoutLocation = state.location === 'home' ? 'home' : 'gym';
+
   // Sync week browser when cursor week changes (e.g. backup restore or full reset)
   useEffect(() => {
     setSelectedWeek(state.cursor.week);
@@ -126,7 +130,7 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
 
   const completedKeySet = new Set(state.sessions.map((s) => `${s.week}-${s.day}`));
 
-  const daysInSelectedWeek = getDaysInWeek(selectedWeek);
+  const daysInSelectedWeek = getDaysInWeek(selectedWeek, location);
   const selectedPhase: PhaseNumber =
     selectedWeek <= 3 ? 1 : selectedWeek <= 8 ? 2 : 3;
 
@@ -259,11 +263,9 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
       <div className="space-y-3">
         <div>
           <p className="text-[11px] font-bold uppercase tracking-widest text-rose-400">
-            12-Week Express Blueprint
-          </p>
-          <h1 className="text-2xl font-extrabold text-white tracking-tight">
             Program &amp; Settings
-          </h1>
+          </p>
+          <h1 className="text-2xl font-extrabold text-white tracking-tight">More</h1>
         </div>
 
         <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#171a21] border border-[#2a303d]">
@@ -276,7 +278,7 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                 : 'text-gray-400'
             }`}
           >
-            12-Week Program &amp; Guide
+            Program &amp; Guide
           </button>
           <button
             type="button"
@@ -287,7 +289,7 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                 : 'text-gray-400'
             }`}
           >
-            Sheets Sync &amp; Backup
+            Sync &amp; Backup
           </button>
         </div>
       </div>
@@ -302,13 +304,28 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
         <div className="space-y-4">
           {/* Phase & Week Selector */}
           <section className="p-4 rounded-3xl bg-[#171a21] border border-[#2a303d] space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <p className="text-xs font-bold uppercase tracking-wider text-rose-400">
                 {PHASE_META[selectedPhase].name}
               </p>
-              <span className="text-[11px] text-gray-400">
-                {PHASE_META[selectedPhase].daysPerWeek} days/wk
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#11141b] border border-[#2a303d] text-[11px] font-semibold text-gray-300">
+                  {location === 'home' ? (
+                    <>
+                      <Home className="w-3 h-3 text-sky-400" />
+                      Showing Home plan
+                    </>
+                  ) : (
+                    <>
+                      <Dumbbell className="w-3 h-3 text-rose-400" />
+                      Showing Gym plan
+                    </>
+                  )}
+                </span>
+                <span className="text-[11px] text-gray-400">
+                  {PHASE_META[selectedPhase].daysPerWeek}d/wk
+                </span>
+              </div>
             </div>
             <p className="text-xs text-gray-400 leading-snug">
               {PHASE_META[selectedPhase].goal}
@@ -318,7 +335,7 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
             <div className="grid grid-cols-6 gap-1.5 pt-1">
               {Array.from({ length: 12 }, (_, i) => i + 1).map((wk) => {
                 const isCursorWeek = state.cursor.week === wk;
-                const wkDays = getDaysInWeek(wk);
+                const wkDays = getDaysInWeek(wk, location);
                 const wkDone = wkDays.every((d) =>
                   completedKeySet.has(`${wk}-${d.day}`)
                 );
@@ -399,7 +416,8 @@ export const ProgramSettingsView: React.FC<ProgramSettingsViewProps> = ({
                   {isConfirmingOverwrite && state.activeDraft ? (
                     <div className="p-3 rounded-2xl bg-[#11141a] border border-amber-500/40 space-y-2">
                       <p className="text-xs text-amber-200 leading-snug">
-                        Replace active workout{' '}
+                        Replace active{' '}
+                        {state.activeDraft.location === 'home' ? 'Home' : 'Gym'} workout{' '}
                         <span className="font-bold text-white">
                           Wk {state.activeDraft.week} · Day {state.activeDraft.day}
                         </span>{' '}

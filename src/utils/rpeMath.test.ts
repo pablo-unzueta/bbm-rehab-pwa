@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   autoregulateRemainingSets,
   calculateE1RM,
+  describeEffortPlainEnglish,
+  effortToRpe,
   generateMachineWarmups,
   hasOvershotTopRpe,
   roundToNearest,
@@ -12,7 +14,13 @@ import {
   computeWeeklyLoadMetrics,
   findTrimmableSetTarget,
 } from './pacing';
-import { ALL_WORKOUT_DAYS, getGppForWeek } from '../data/program';
+import {
+  ALL_HOME_WORKOUT_DAYS,
+  ALL_WORKOUT_DAYS,
+  getDayPrescription,
+  getDaysInWeek,
+  getGppForWeek,
+} from '../data/program';
 import {
   BUILTIN_EXERCISES,
   getExerciseById,
@@ -22,13 +30,21 @@ import {
 } from '../data/exercises';
 import {
   advanceCursorAfterSession,
+  buildGuidedStepQueue,
   buildWorkoutDraft,
+  findFirstIncompleteStepIndex,
   findPending24hCheckSession,
   getLastUsedWeightForExercise,
   getLatestE1rmForExercise,
+  getOverrideKey,
   shouldPromptPhase1Gate,
 } from './workoutFactory';
-import { createInitialState } from './storage';
+import {
+  buildWorkoutCsv,
+  createInitialState,
+  sanitizeAppState,
+} from './storage';
+import { buildSessionSyncItem, CODE_GS_SCRIPT } from './sheetsSync';
 import type {
   CompletedSession,
   GppLogEntry,
@@ -61,6 +77,7 @@ function mkCompletedSession(
     phase: overrides.phase ?? 1,
     week: overrides.week ?? 1,
     day: overrides.day ?? 1,
+    ...(overrides.location !== undefined ? { location: overrides.location } : {}),
     title: overrides.title ?? 'Test Session',
     durationMin: overrides.durationMin ?? 25,
     sessionRpe: overrides.sessionRpe ?? 6,
@@ -81,6 +98,7 @@ function mkGppLog(overrides: Partial<GppLogEntry> = {}): GppLogEntry {
     completedAt: overrides.completedAt ?? new Date(2026, 0, 6, 12, 0).getTime(),
     phase: overrides.phase ?? 1,
     week: overrides.week ?? 1,
+    ...(overrides.location !== undefined ? { location: overrides.location } : {}),
     prescriptionId: overrides.prescriptionId ?? 'p1_liss',
     category: overrides.category ?? 'liss',
     title: overrides.title ?? 'LISS Conditioning',
@@ -731,5 +749,797 @@ describe('Barbell-free program integrity', () => {
         }
       }
     }
+  });
+});
+
+describe('V2 Home program, Home exercises & Home GPP integrity', () => {
+  it('defines all 40 barbell-free Home days with valid homeCompatible IDs, 3-cue Home moves, and monotonic ladders', () => {
+    const newHomeIds = [
+      'plyo_box_squat_bw',
+      'goblet_box_squat',
+      'plyo_box_step_up',
+      'bench_split_squat',
+      'bench_glute_bridge',
+    ] as const;
+
+    for (const id of newHomeIds) {
+      const def = getExerciseById(id);
+      expect(def.id).toBe(id);
+      expect(def.homeCompatible).toBe(true);
+      expect(def.setupCues).toHaveLength(3);
+      expect(def.youtubeQuery.length).toBeGreaterThan(5);
+    }
+
+    expect(ALL_HOME_WORKOUT_DAYS).toHaveLength(40);
+    for (let wk = 1; wk <= 12; wk++) {
+      const expectedCount = wk >= 9 ? 4 : 3;
+      expect(getDaysInWeek(wk, 'home')).toHaveLength(expectedCount);
+      expect(getDaysInWeek(wk, 'gym')).toHaveLength(expectedCount);
+    }
+
+    for (const day of ALL_HOME_WORKOUT_DAYS) {
+      expect(day.estimatedMinutes).toBeLessThanOrEqual(30);
+      for (const slot of day.slots) {
+        const def = getExerciseById(slot.defaultExerciseId);
+        expect(def.id).toBe(slot.defaultExerciseId);
+        expect(def.homeCompatible).toBe(true);
+        expect(slot.movementClass).toBe(def.movementClass);
+        expect(def.setupCues.length).toBeGreaterThanOrEqual(2);
+        expect(def.name.toLowerCase()).not.toContain('barbell');
+        expect(def.name.toLowerCase()).not.toContain('leg press');
+        expect(def.name.toLowerCase()).not.toContain('cable');
+      }
+    }
+
+    // Spot-check exact V2 Section 3 Home lineup across Phases 1–3
+    expect(getDayPrescription(1, 1, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'plyo_box_squat_bw',
+      'db_flat_bench',
+      'crunch',
+      'superman',
+      'back_ext_45_bw',
+    ]);
+    expect(getDayPrescription(1, 2, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'back_ext_45_bw',
+      'db_flat_bench',
+      'ab_mat_situp',
+      'sphinx_cobra',
+      'plyo_box_squat_bw',
+    ]);
+    expect(getDayPrescription(1, 3, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'plyo_box_squat_bw',
+      'back_ext_45_bw',
+      'crunch',
+      'bench_glute_bridge',
+      'db_flat_bench',
+    ]);
+    expect(getDayPrescription(4, 1, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'goblet_box_squat',
+      'db_seated_ohp',
+      'back_ext_45_bw',
+    ]);
+    expect(getDayPrescription(4, 2, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'db_flat_bench',
+      'db_incline_15',
+      'ab_mat_situp',
+    ]);
+    expect(getDayPrescription(4, 3, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'back_ext_45_weighted',
+      'db_high_incline',
+      'plyo_box_step_up',
+    ]);
+    expect(getDayPrescription(9, 1, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'goblet_box_squat',
+      'db_seated_ohp',
+      'db_incline_15',
+    ]);
+    expect(getDayPrescription(9, 2, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'db_flat_bench',
+      'back_ext_45_weighted',
+      'bench_glute_bridge',
+    ]);
+    expect(getDayPrescription(9, 3, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'bench_glute_bridge',
+      'db_incline_15',
+      'incline_pushup',
+    ]);
+    expect(getDayPrescription(9, 4, 'home').slots.map((s) => s.defaultExerciseId)).toEqual([
+      'plyo_box_step_up',
+      'db_high_incline',
+      'db_row_supported',
+    ]);
+
+    // Strictly monotonic unique threatRank (1..N) across every class, plus non-empty Home ladders
+    const classes = Object.keys(MOVEMENT_CLASS_LABELS) as MovementClass[];
+    for (const mc of classes) {
+      const fullLadder = getThreatLadder(mc);
+      expect(fullLadder.map((e) => e.threatRank)).toEqual(
+        fullLadder.map((_, i) => i + 1)
+      );
+      const homeLadder = getThreatLadder(mc, [], 'home');
+      expect(homeLadder.length).toBeGreaterThanOrEqual(1);
+      for (let i = 1; i < homeLadder.length; i++) {
+        expect(homeLadder[i].threatRank).toBeGreaterThan(homeLadder[i - 1].threatRank);
+      }
+    }
+
+    // Home GPP adapts suggestions and stays strictly <= 25 min (6-min Phase 3 AMRAPs)
+    for (let wk = 1; wk <= 12; wk++) {
+      const homeGpp = getGppForWeek(wk, 'home');
+      for (const g of homeGpp) {
+        expect(g.durationMin).toBeLessThanOrEqual(25);
+        if (g.timerMode === 'amrap') {
+          expect(g.durationMin).toBe(6);
+        }
+        const joined = `${g.description} ${(g.suggestedExercises ?? []).join(' ')}`.toLowerCase();
+        expect(joined).not.toContain('lat pulldown');
+        expect(joined).not.toContain('cable');
+      }
+    }
+    const p3HomeArms = getGppForWeek(9, 'home').find((g) => g.id === 'p3_arms');
+    expect(p3HomeArms?.suggestedExercises?.[0]).toContain('DB Overhead Triceps Extension');
+  });
+
+  it('tracks Home vs Gym exercise e1RM/weights and phase overrides independently', () => {
+    const initial = createInitialState();
+    const gymLegPressE1rm = calculateE1RM(250, 8, 8, 'plates_added');
+    const homeGobletE1rm = calculateE1RM(45, 8, 8, 'bw_plus');
+
+    const gymSession = mkCompletedSession({
+      sessionId: 'gym-w5d1',
+      completedAt: new Date(2026, 2, 10, 8, 0).getTime(),
+      phase: 2,
+      week: 5,
+      day: 1,
+      location: 'gym',
+      exercises: [
+        {
+          slotId: 'p2_primary_squat',
+          label: 'Station 1',
+          exerciseId: 'leg_press_45',
+          exerciseName: '45° Leg Press',
+          movementClass: 'squat',
+          loadType: 'plates_added',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 250, reps: 8, rpe: 8, completed: true, e1rm: gymLegPressE1rm })],
+        },
+      ],
+    });
+
+    const homeSession = mkCompletedSession({
+      sessionId: 'home-w5d1',
+      completedAt: new Date(2026, 2, 12, 8, 0).getTime(),
+      phase: 2,
+      week: 5,
+      day: 1,
+      location: 'home',
+      exercises: [
+        {
+          slotId: 'p2_primary_squat',
+          label: 'Station 1',
+          exerciseId: 'goblet_box_squat',
+          exerciseName: 'Goblet Box Squat (1 DB)',
+          movementClass: 'squat',
+          loadType: 'bw_plus',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 45, reps: 8, rpe: 8, completed: true, e1rm: homeGobletE1rm })],
+        },
+      ],
+    });
+
+    // Build Gym draft when ONLY Home session exists -> leg_press_45 must NOT inherit goblet weight
+    const gymNoHistory = buildWorkoutDraft(6, 1, [homeSession], initial.settings, 'gym');
+    expect(gymNoHistory.location).toBe('gym');
+    expect(gymNoHistory.bonusAccepted).toBe(false);
+    expect(gymNoHistory.exercises[0].exerciseId).toBe('leg_press_45');
+    expect(gymNoHistory.exercises[0].sets[0].suggestedWeight).toBeNull();
+
+    // Build Home draft when ONLY Gym session exists -> goblet_box_squat must NOT inherit 250 lb leg press!
+    const homeNoHistory = buildWorkoutDraft(6, 1, [gymSession], initial.settings, 'home');
+    expect(homeNoHistory.location).toBe('home');
+    expect(homeNoHistory.bonusAccepted).toBe(false);
+    expect(homeNoHistory.exercises[0].exerciseId).toBe('goblet_box_squat');
+    expect(homeNoHistory.exercises[0].sets[0].suggestedWeight).toBeNull();
+
+    // When both histories exist, each location pre-fills its own independent weight
+    const gymWithBoth = buildWorkoutDraft(6, 1, [gymSession, homeSession], initial.settings, 'gym');
+    const homeWithBoth = buildWorkoutDraft(6, 1, [gymSession, homeSession], initial.settings, 'home');
+    expect(gymWithBoth.exercises[0].sets[0].suggestedWeight).toBeGreaterThanOrEqual(180);
+    expect(homeWithBoth.exercises[0].sets[0].suggestedWeight).toBeLessThanOrEqual(45);
+    expect(homeWithBoth.exercises[0].sets[0].suggestedWeight).toBeGreaterThan(0);
+
+    // Location-scoped overrides vs legacy V1 gym-only fallback
+    const settingsWithOverrides = {
+      ...initial.settings,
+      phaseExerciseOverrides: {
+        'p2:p2_primary_squat': 'horiz_leg_press', // legacy V1 gym key
+        [getOverrideKey('home', 2, 'p2_primary_squat')]: 'bench_split_squat',
+      },
+    };
+    const gymLegacyFallback = buildWorkoutDraft(6, 1, [], settingsWithOverrides, 'gym');
+    const homeScoped = buildWorkoutDraft(6, 1, [], settingsWithOverrides, 'home');
+    expect(gymLegacyFallback.exercises[0].exerciseId).toBe('horiz_leg_press');
+    expect(homeScoped.exercises[0].exerciseId).toBe('bench_split_squat');
+
+    // Legacy V1 key must NOT leak into Home mode when no home override exists
+    const settingsLegacyOnly = {
+      ...initial.settings,
+      phaseExerciseOverrides: {
+        'p2:p2_primary_squat': 'horiz_leg_press',
+      },
+    };
+    const homeUnpolluted = buildWorkoutDraft(6, 1, [], settingsLegacyOnly, 'home');
+    expect(homeUnpolluted.exercises[0].exerciseId).toBe('goblet_box_squat');
+  });
+});
+
+describe('V2 Guided Step Engine & Plain-English Effort Autoregulation', () => {
+  it('builds guided step queue with warm-ups, station switches, interleaved P1 supersets, skipped sets, and bonus', () => {
+    const initial = createInitialState();
+    // Phase 1 Day 1 (Gym): leg_press_45 (1 wu + 3 sets), machine_chest_press (1 wu + 3 sets),
+    // crunch (3 sets) <-> superman (3 sets), bonus cable_pull_through (1 wu + 3 sets)
+    const draft = buildWorkoutDraft(1, 1, [], initial.settings, 'gym');
+
+    const coreSteps = buildGuidedStepQueue(draft.exercises, false);
+    // 1 wu + 3 sets (Station 1) + 1 wu + 3 sets (Station 2) + 6 interleaved superset sets = 14 steps
+    expect(coreSteps).toHaveLength(14);
+    expect(coreSteps.every((s) => !s.isBonus)).toBe(true);
+
+    // Station 1: warmup then 3 sets, NO stationSwitchBefore on step 0 or within station
+    expect(coreSteps[0]).toMatchObject({ kind: 'warmup', exerciseIndex: 0, warmupIndex: 0 });
+    expect(coreSteps[0].stationSwitchBefore).toBeUndefined();
+    expect(coreSteps[1]).toMatchObject({ kind: 'set', exerciseIndex: 0, setIndex: 0 });
+    expect(coreSteps[1].stationSwitchBefore).toBeUndefined();
+
+    // Station 2: first step has stationSwitchBefore: true; subsequent sets do not
+    expect(coreSteps[4]).toMatchObject({
+      kind: 'warmup',
+      exerciseIndex: 1,
+      warmupIndex: 0,
+      stationSwitchBefore: true,
+    });
+    expect(coreSteps[5]).toMatchObject({ kind: 'set', exerciseIndex: 1, setIndex: 0 });
+    expect(coreSteps[5].stationSwitchBefore).toBeUndefined();
+
+    // Floor superset interleaved A1 -> B1 -> A2 -> B2 -> A3 -> B3 (indices 8..13)
+    const supersetSteps = coreSteps.slice(8);
+    expect(supersetSteps.map((s) => [s.exerciseIndex, s.setIndex, s.supersetRoundNum])).toEqual([
+      [2, 0, 1],
+      [3, 0, 1],
+      [2, 1, 2],
+      [3, 1, 2],
+      [2, 2, 3],
+      [3, 2, 3],
+    ]);
+    expect(supersetSteps.every((s) => s.isSupersetRound && s.supersetRoundsTotal === 3)).toBe(true);
+    // Entering floor superset from Station 2 is a station switch, but alternating A <-> B is NOT
+    expect(supersetSteps[0].stationSwitchBefore).toBe(true);
+    for (let i = 1; i < supersetSteps.length; i++) {
+      expect(supersetSteps[i].stationSwitchBefore).toBeUndefined();
+    }
+
+    // With includeBonus = true: appends bonus exercise (1 wu + 3 sets) with stationSwitchBefore on first bonus step
+    const fullSteps = buildGuidedStepQueue(draft.exercises, true);
+    expect(fullSteps).toHaveLength(18);
+    expect(fullSteps[14]).toMatchObject({
+      kind: 'warmup',
+      exerciseIndex: 4,
+      warmupIndex: 0,
+      isBonus: true,
+      stationSwitchBefore: true,
+    });
+    expect(fullSteps.slice(14).every((s) => s.isBonus)).toBe(true);
+
+    // Skipped sets are omitted, and fully-skipped exercises omit warmups too
+    const withSkips = draft.exercises.map((ex, exIdx) => {
+      if (exIdx === 0) {
+        return {
+          ...ex,
+          sets: ex.sets.map((s, sIdx) => (sIdx === 2 ? { ...s, skipped: true } : s)),
+        };
+      }
+      if (exIdx === 1) {
+        return {
+          ...ex,
+          sets: ex.sets.map((s) => ({ ...s, skipped: true })),
+        };
+      }
+      return ex;
+    });
+    const skippedQueue = buildGuidedStepQueue(withSkips, false);
+    // Station 1: 1 wu + 2 sets (3); Station 2: fully skipped (0); Floor superset: 6 -> total 9
+    expect(skippedQueue).toHaveLength(9);
+    expect(skippedQueue.some((s) => s.exerciseIndex === 1)).toBe(false);
+
+    // findFirstIncompleteStepIndex tracks progress and returns -1 when all steps finish
+    expect(findFirstIncompleteStepIndex(coreSteps, draft.exercises)).toBe(0);
+    const partialExercises = draft.exercises.map((ex, idx) =>
+      idx === 0
+        ? {
+            ...ex,
+            warmups: ex.warmups.map((w) => ({ ...w, completed: true })),
+            sets: ex.sets.map((s, sIdx) => (sIdx < 2 ? { ...s, completed: true } : s)),
+          }
+        : ex
+    );
+    expect(findFirstIncompleteStepIndex(coreSteps, partialExercises)).toBe(3); // Station 1 Set 3
+
+    const allCoreComplete = draft.exercises.map((ex) =>
+      ex.isBonus
+        ? ex
+        : {
+            ...ex,
+            warmups: ex.warmups.map((w) => ({ ...w, completed: true })),
+            sets: ex.sets.map((s) => ({ ...s, completed: true })),
+          }
+    );
+    expect(findFirstIncompleteStepIndex(coreSteps, allCoreComplete)).toBe(-1);
+  });
+
+  it('maps plain-English effort ratings to exact BBM RPEs and drives autoregulation', () => {
+    expect(describeEffortPlainEnglish(4).label).toBe('Very Easy');
+    expect(describeEffortPlainEnglish(4.5).label).toBe('Very Easy');
+    expect(describeEffortPlainEnglish(5).label).toBe('Easy effort');
+    expect(describeEffortPlainEnglish(6).label).toBe('Light–Moderate');
+    expect(describeEffortPlainEnglish(7).label).toBe('Moderate (3 left)');
+    expect(describeEffortPlainEnglish(8).label).toBe('Challenging (2 left)');
+    expect(describeEffortPlainEnglish(9).label).toBe('Hard (1 left)');
+
+    expect(effortToRpe(6, 'just_right')).toBe(6);
+    expect(effortToRpe(6, 'too_easy')).toBe(5);
+    expect(effortToRpe(6, 'too_hard')).toBe(7.5);
+    // Clamps cleanly to [4, 10]
+    expect(effortToRpe(4, 'too_easy')).toBe(4);
+    expect(effortToRpe(9, 'too_hard')).toBe(10);
+
+    // End-to-end autoregulation: Too Easy nudges remaining weights UP vs Just Right; Too Hard drops them DOWN
+    const baseSets: LoggedSet[] = [
+      mkSet({ id: '1', setNumber: 1, targetReps: 8, targetRpe: 6, weight: 200, reps: 8 }),
+      mkSet({ id: '2', setNumber: 2, targetReps: 8, targetRpe: 7, weight: 205, reps: 8 }),
+      mkSet({ id: '3', setNumber: 3, targetReps: 8, targetRpe: 8, weight: 215, reps: 8 }),
+    ];
+
+    const rightSets = baseSets.map((s, idx) =>
+      idx === 0 ? { ...s, rpe: effortToRpe(s.targetRpe, 'just_right'), completed: true } : s
+    );
+    const rightRes = autoregulateRemainingSets(rightSets, 0, 'plates_added');
+
+    const easySets = baseSets.map((s, idx) =>
+      idx === 0 ? { ...s, rpe: effortToRpe(s.targetRpe, 'too_easy'), completed: true } : s
+    );
+    const easyRes = autoregulateRemainingSets(easySets, 0, 'plates_added');
+    expect(easyRes.overshotTopRpe).toBe(false);
+    expect(easyRes.sets[1].weight as number).toBeGreaterThan(rightRes.sets[1].weight as number);
+
+    const hardSets = baseSets.map((s, idx) =>
+      idx === 0
+        ? { ...s, rpe: 6, completed: true }
+        : idx === 1
+        ? { ...s, rpe: effortToRpe(s.targetRpe, 'too_hard'), completed: true } // 7 + 1.5 = 8.5 > max 8!
+        : s
+    );
+    const hardRes = autoregulateRemainingSets(hardSets, 1, 'plates_added');
+    expect(hardRes.overshotTopRpe).toBe(true);
+    expect(hardRes.sets[2].weight as number).toBeLessThan(205);
+  });
+});
+
+describe('V2 Location sanitization, CSV export, Sheets payload & Code.gs migration', () => {
+  it('sanitizes location cleanly, adds Location as rightmost CSV column, and includes it in sync payloads', () => {
+    const initial = createInitialState();
+    expect(initial.location).toBe('gym');
+    expect(initial.updatedAt).toBe(0);
+
+    // Legacy V1 state without location defaults to 'gym'
+    const migrated = sanitizeAppState({
+      version: 1,
+      updatedAt: 12345,
+      sessions: [
+        mkCompletedSession({ sessionId: 'legacy-1' }),
+        mkCompletedSession({ sessionId: 'home-1', location: 'home' }),
+      ],
+      gppLogs: [
+        mkGppLog({ entryId: 'g-home', location: 'home' }),
+        mkGppLog({ entryId: 'g-bad', location: 'mars' as unknown as 'gym' }),
+      ],
+      activeDraft: {
+        ...buildWorkoutDraft(1, 1, [], initial.settings, 'home'),
+        bonusAccepted: true,
+      },
+    });
+    expect(migrated.location).toBe('gym');
+    expect(migrated.sessions[0].location).toBe('gym');
+    expect(migrated.sessions[1].location).toBe('home');
+    expect(migrated.gppLogs[0].location).toBe('home');
+    expect(migrated.gppLogs[1].location).toBe('gym');
+    expect(migrated.activeDraft?.location).toBe('home');
+    expect(migrated.activeDraft?.bonusAccepted).toBe(true);
+
+    // Invalid root location sanitizes to 'gym'; valid 'home' preserves
+    expect(sanitizeAppState({ location: 'home' }).location).toBe('home');
+    expect(sanitizeAppState({ location: 'garage' }).location).toBe('gym');
+
+    // CSV puts Location as rightmost column with 'Gym' / 'Home'
+    const homeSession = mkCompletedSession({
+      sessionId: 'csv-home',
+      location: 'home',
+      notes: '=SUM(A1:A2)',
+      exercises: [
+        {
+          slotId: 'p2_primary_squat',
+          label: 'Station 1',
+          exerciseId: 'goblet_box_squat',
+          exerciseName: 'Goblet Box Squat (1 DB)',
+          movementClass: 'squat',
+          loadType: 'bw_plus',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 40, reps: 10, targetRpe: 6, rpe: 6, completed: true, e1rm: 62 })],
+        },
+      ],
+    });
+    const gymSession = mkCompletedSession({
+      sessionId: 'csv-gym',
+      location: 'gym',
+      exercises: [
+        {
+          slotId: 'p1_squat',
+          label: 'Station 1',
+          exerciseId: 'leg_press_45',
+          exerciseName: '45° Leg Press',
+          movementClass: 'squat',
+          loadType: 'plates_added',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 180, reps: 10, targetRpe: 6, rpe: 6, completed: true, e1rm: 280 })],
+        },
+      ],
+    });
+
+    const csv = buildWorkoutCsv({
+      ...initial,
+      sessions: [homeSession, gymSession],
+    });
+    const lines = csv.split('\n');
+    expect(lines).toHaveLength(3);
+    const headers = lines[0].split(',');
+    expect(headers[headers.length - 1]).toBe('Location');
+    expect(headers[headers.length - 2]).toBe('Notes');
+    expect(lines[1].endsWith(",'=SUM(A1:A2),Home")).toBe(true);
+    expect(lines[2].endsWith(',Gym')).toBe(true);
+
+    // Sync payload includes Location on both session and workoutRows
+    const syncItem = buildSessionSyncItem(homeSession);
+    const payload = syncItem.payload as {
+      session: Record<string, unknown>;
+      workoutRows: Array<Record<string, unknown>>;
+    };
+    expect(payload.session.location).toBe('Home');
+    expect(payload.workoutRows[0].location).toBe('Home');
+  });
+
+  it('auto-appends missing Location header cleanly on the right in Code.gs without shifting existing columns', async () => {
+    // Load Node's vm module dynamically without requiring @types/node in browser tsconfig
+    const vmModName = 'node:vm';
+    const vm = (await import(/* @vite-ignore */ vmModName)) as {
+      Script: new (code: string) => {
+        runInNewContext: (ctx: Record<string, unknown>) => unknown;
+      };
+    };
+
+    interface MockSheet {
+      name: string;
+      grid: unknown[][];
+      boldCells: Array<{ r: number; c: number }>;
+      frozenRows: number;
+      getLastRow: () => number;
+      getLastColumn: () => number;
+      appendRow: (row: unknown[]) => void;
+      setFrozenRows: (n: number) => void;
+      getRange: (
+        row: number,
+        col: number,
+        numRows?: number,
+        numCols?: number
+      ) => {
+        getValues: () => unknown[][];
+        setValues: (vals: unknown[][]) => void;
+        setValue: (val: unknown) => void;
+        setFontWeight: (weight: string) => void;
+      };
+    }
+
+    const createMockSheet = (name: string, initialGrid: unknown[][] = []): MockSheet => {
+      const sheet: MockSheet = {
+        name,
+        grid: initialGrid.map((r) => [...r]),
+        boldCells: [],
+        frozenRows: 0,
+        getLastRow: () => sheet.grid.length,
+        getLastColumn: () =>
+          sheet.grid.reduce((max, r) => Math.max(max, r.length), 0),
+        appendRow: (row: unknown[]) => {
+          sheet.grid.push([...row]);
+        },
+        setFrozenRows: (n: number) => {
+          sheet.frozenRows = n;
+        },
+        getRange: (row: number, col: number, numRows = 1, numCols = 1) => ({
+          getValues: () => {
+            const out: unknown[][] = [];
+            for (let r = 0; r < numRows; r++) {
+              const rowArr = sheet.grid[row - 1 + r] ?? [];
+              const slice: unknown[] = [];
+              for (let c = 0; c < numCols; c++) {
+                slice.push(rowArr[col - 1 + c] ?? '');
+              }
+              out.push(slice);
+            }
+            return out;
+          },
+          setValues: (vals: unknown[][]) => {
+            for (let r = 0; r < vals.length; r++) {
+              const rIdx = row - 1 + r;
+              while (sheet.grid.length <= rIdx) sheet.grid.push([]);
+              for (let c = 0; c < vals[r].length; c++) {
+                const cIdx = col - 1 + c;
+                while (sheet.grid[rIdx].length <= cIdx) sheet.grid[rIdx].push('');
+                sheet.grid[rIdx][cIdx] = vals[r][c];
+              }
+            }
+          },
+          setValue: (val: unknown) => {
+            const rIdx = row - 1;
+            const cIdx = col - 1;
+            while (sheet.grid.length <= rIdx) sheet.grid.push([]);
+            while (sheet.grid[rIdx].length <= cIdx) sheet.grid[rIdx].push('');
+            sheet.grid[rIdx][cIdx] = val;
+          },
+          setFontWeight: (weight: string) => {
+            if (weight === 'bold') {
+              for (let r = 0; r < numRows; r++) {
+                for (let c = 0; c < numCols; c++) {
+                  sheet.boldCells.push({ r: row + r, c: col + c });
+                }
+              }
+            }
+          },
+        }),
+      };
+      return sheet;
+    };
+
+    const runCodeGs = (
+      initialSheets: MockSheet[],
+      scriptToken = 'secret-v2-token'
+    ) => {
+      const sheetsByName = new Map<string, MockSheet>();
+      for (const s of initialSheets) sheetsByName.set(s.name, s);
+
+      let locked = false;
+      const sandbox: Record<string, unknown> = {
+        SpreadsheetApp: {
+          getActiveSpreadsheet: () => ({
+            getName: () => 'BBM Rehab Test Sheet',
+            getSheetByName: (name: string) => sheetsByName.get(name) ?? null,
+            insertSheet: (name: string) => {
+              const created = createMockSheet(name);
+              sheetsByName.set(name, created);
+              return created;
+            },
+          }),
+        },
+        LockService: {
+          getScriptLock: () => ({
+            tryLock: () => {
+              locked = true;
+              return true;
+            },
+            hasLock: () => locked,
+            releaseLock: () => {
+              locked = false;
+            },
+          }),
+        },
+        PropertiesService: {
+          getScriptProperties: () => ({
+            getProperty: (k: string) => (k === 'SECRET_TOKEN' ? scriptToken : null),
+          }),
+        },
+        ContentService: {
+          MimeType: { JSON: 'application/json' },
+          createTextOutput: (text: string) => ({
+            text,
+            setMimeType: () => ({ text }),
+          }),
+        },
+      };
+
+      const script = new vm.Script(`${CODE_GS_SCRIPT}\nthis.__doPost = doPost;`);
+      script.runInNewContext(sandbox);
+      const doPost = sandbox.__doPost as (e: {
+        postData: { contents: string };
+      }) => { text: string };
+
+      const post = (body: Record<string, unknown>) =>
+        JSON.parse(doPost({ postData: { contents: JSON.stringify(body) } }).text) as {
+          ok: boolean;
+          error?: string;
+        };
+
+      return { post, sheetsByName };
+    };
+
+    // Case 1: Existing V1 sheets WITHOUT Location column + existing V1 data rows
+    const legacySessionsHeaders = [
+      'Timestamp',
+      'SessionId',
+      'Phase',
+      'Week',
+      'Day',
+      'DurationMin',
+      'SessionRPE',
+      'SessionAU',
+      'PostPain',
+      'FunctionOK',
+      'Flare24h',
+      'Notes',
+    ];
+    const legacySessionRow = [
+      '2026-01-01T12:00:00.000Z',
+      'v1-sess-1',
+      1,
+      1,
+      1,
+      25,
+      6,
+      150,
+      2,
+      'YES',
+      'OK',
+      'Old V1 note',
+    ];
+    const legacyLogHeaders = [
+      'Timestamp',
+      'SessionId',
+      'Phase',
+      'Week',
+      'Day',
+      'Exercise',
+      'LoadType',
+      'SetNum',
+      'WeightLbs',
+      'Reps',
+      'TargetRPE',
+      'ActualRPE',
+      'E1RM',
+      'Tonnage',
+      'PainFlag',
+    ];
+    const legacyLogRow = [
+      '2026-01-01T12:00:00.000Z',
+      'v1-sess-1',
+      1,
+      1,
+      1,
+      '45° Leg Press',
+      'Plates Added',
+      1,
+      180,
+      15,
+      4,
+      4,
+      368,
+      2700,
+      'NO',
+    ];
+
+    // Also include a user custom column 13 ('CoachNotes') on Sessions to verify dynamic column placement!
+    const sessionsSheet = createMockSheet('Sessions', [
+      [...legacySessionsHeaders, 'CoachNotes'],
+      [...legacySessionRow, 'Keep me intact'],
+    ]);
+    const logSheet = createMockSheet('Workout Log', [
+      legacyLogHeaders,
+      legacyLogRow,
+    ]);
+
+    const { post } = runCodeGs([sessionsSheet, logSheet]);
+
+    // Wrong token must be rejected
+    expect(post({ token: 'wrong', kind: 'ping' })).toMatchObject({
+      ok: false,
+      error: 'Invalid secret token',
+    });
+
+    // Sync a V2 Home session
+    const homeSession = mkCompletedSession({
+      sessionId: 'v2-home-1',
+      phase: 2,
+      week: 4,
+      day: 1,
+      location: 'home',
+      notes: '=HYPERLINK("bad")',
+      exercises: [
+        {
+          slotId: 'p2_primary_squat',
+          label: 'Station 1',
+          exerciseId: 'goblet_box_squat',
+          exerciseName: 'Goblet Box Squat (1 DB)',
+          movementClass: 'squat',
+          loadType: 'bw_plus',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 35, reps: 10, targetRpe: 6, rpe: 6, completed: true, e1rm: 55 })],
+        },
+      ],
+    });
+    const syncItem = buildSessionSyncItem(homeSession);
+    const res = post({ token: 'secret-v2-token', ...syncItem.payload });
+    expect(res).toEqual({ ok: true });
+
+    // Sessions: existing 13 headers untouched; 'Location' appended as col 14 (bolded)
+    expect(sessionsSheet.grid[0]).toEqual([...legacySessionsHeaders, 'CoachNotes', 'Location']);
+    expect(sessionsSheet.boldCells).toContainEqual({ r: 1, c: 14 });
+    // Existing V1 data row completely untouched
+    expect(sessionsSheet.grid[1]).toEqual([...legacySessionRow, 'Keep me intact']);
+    // New V2 row: formula neutralized on Notes, CoachNotes untouched (''), Location === 'Home' in col 14
+    expect(sessionsSheet.grid[2][1]).toBe('v2-home-1');
+    expect(sessionsSheet.grid[2][11]).toBe('\'=HYPERLINK("bad")');
+    expect(sessionsSheet.grid[2][12]).toBe('');
+    expect(sessionsSheet.grid[2][13]).toBe('Home');
+    // Numeric columns remain numbers
+    expect(typeof sessionsSheet.grid[2][2]).toBe('number');
+    expect(typeof sessionsSheet.grid[2][5]).toBe('number');
+
+    // Workout Log: existing 15 headers untouched; 'Location' appended as col 16 (bolded)
+    expect(logSheet.grid[0]).toEqual([...legacyLogHeaders, 'Location']);
+    expect(logSheet.boldCells).toContainEqual({ r: 1, c: 16 });
+    expect(logSheet.grid[1]).toEqual(legacyLogRow);
+    expect(logSheet.grid[2][5]).toBe('Goblet Box Squat (1 DB)');
+    expect(logSheet.grid[2][8]).toBe(35);
+    expect(logSheet.grid[2][15]).toBe('Home');
+
+    // Duplicate POST must be deduplicated cleanly
+    expect(post({ token: 'secret-v2-token', ...syncItem.payload })).toEqual({ ok: true });
+    expect(sessionsSheet.grid).toHaveLength(3);
+    expect(logSheet.grid).toHaveLength(3);
+
+    // Case 2: Fresh spreadsheet creates both sheets with Location as rightmost header
+    const fresh = runCodeGs([]);
+    const gymSession = mkCompletedSession({
+      sessionId: 'v2-gym-1',
+      location: 'gym',
+      exercises: [
+        {
+          slotId: 'p1_squat',
+          label: 'Station 1',
+          exerciseId: 'leg_press_45',
+          exerciseName: '45° Leg Press',
+          movementClass: 'squat',
+          loadType: 'plates_added',
+          isBonus: false,
+          painFlag: false,
+          warmups: [],
+          sets: [mkSet({ weight: 180, reps: 15, targetRpe: 4, rpe: 4, completed: true, e1rm: 368 })],
+        },
+      ],
+    });
+    expect(
+      fresh.post({ token: 'secret-v2-token', ...buildSessionSyncItem(gymSession).payload })
+    ).toEqual({ ok: true });
+    const freshSessions = fresh.sheetsByName.get('Sessions')!;
+    const freshLog = fresh.sheetsByName.get('Workout Log')!;
+    expect(freshSessions.grid[0][freshSessions.grid[0].length - 1]).toBe('Location');
+    expect(freshSessions.grid[1][freshSessions.grid[0].length - 1]).toBe('Gym');
+    expect(freshLog.grid[0][freshLog.grid[0].length - 1]).toBe('Location');
+    expect(freshLog.grid[1][freshLog.grid[0].length - 1]).toBe('Gym');
   });
 });

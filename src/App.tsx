@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Calendar, Dumbbell, RefreshCw, Timer, X } from 'lucide-react';
+import {
+  BarChart3,
+  Dumbbell,
+  RefreshCw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
 import type {
   ActiveGppTimerState,
   ActiveWorkoutDraft,
@@ -9,6 +15,7 @@ import type {
   ExerciseDef,
   GppLogEntry,
   SyncQueueItem,
+  WorkoutLocation,
 } from './types';
 import { getDayPrescription } from './data/program';
 import {
@@ -22,6 +29,7 @@ import {
 import {
   advanceCursorAfterSession,
   buildWorkoutDraft,
+  getOverrideKey,
 } from './utils/workoutFactory';
 import {
   buildFlare24hSyncItem,
@@ -36,7 +44,7 @@ import { GppView } from './components/GppView';
 import { ProgressView } from './components/ProgressView';
 import { ProgramSettingsView } from './components/ProgramSettingsView';
 
-type NavTab = 'today' | 'gpp' | 'progress' | 'program';
+type NavTab = 'today' | 'progress' | 'more';
 
 const SYNC_BACKOFF_MS = [1_000, 4_000, 15_000, 60_000] as const;
 const AUTO_SYNC_DEBOUNCE_MS = 600;
@@ -102,6 +110,7 @@ export const App: React.FC<AppProps> = ({
   const [state, setState] = useState<AppState>(() => loadStateSync());
   const [hydrated, setHydrated] = useState(false);
   const [tab, setTab] = useState<NavTab>('today');
+  const [showGpp, setShowGpp] = useState(false);
   const [inWorkout, setInWorkout] = useState(false);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -424,9 +433,48 @@ export const App: React.FC<AppProps> = ({
 
   const startWorkout = (week: number, day: number) => {
     const current = stateRef.current;
-    const draft = buildWorkoutDraft(week, day, current.sessions, current.settings);
+    const loc: WorkoutLocation = current.location === 'home' ? 'home' : 'gym';
+    const draft = buildWorkoutDraft(
+      week,
+      day,
+      current.sessions,
+      current.settings,
+      loc
+    );
     mutateState((prev) => ({ ...prev, activeDraft: draft }));
+    setShowGpp(false);
     setInWorkout(true);
+  };
+
+  const handleSwitchWorkoutLocation = (nextLoc: WorkoutLocation) => {
+    mutateState((prev) => {
+      const draft = prev.activeDraft;
+      if (!draft) {
+        return prev.location === nextLoc ? prev : { ...prev, location: nextLoc };
+      }
+      const completedSets = draft.exercises.reduce(
+        (sum, ex) => sum + ex.sets.filter((s) => s.completed).length,
+        0
+      );
+      if (completedSets > 0) {
+        return prev;
+      }
+      if (draft.location === nextLoc && prev.location === nextLoc) {
+        return prev;
+      }
+      const rebuilt = buildWorkoutDraft(
+        draft.week,
+        draft.day,
+        prev.sessions,
+        prev.settings,
+        nextLoc
+      );
+      return {
+        ...prev,
+        location: nextLoc,
+        activeDraft: rebuilt,
+      };
+    });
   };
 
   const handleUpdateDraft = (next: ActiveWorkoutDraft) => {
@@ -445,18 +493,27 @@ export const App: React.FC<AppProps> = ({
     [mutateState]
   );
 
-  const handleSaveOverride = (phase: number, slotId: string, exerciseId: string) => {
-    const key = `p${phase}:${slotId}`;
-    mutateState((prev) => ({
-      ...prev,
-      settings: {
-        ...prev.settings,
-        phaseExerciseOverrides: {
-          ...prev.settings.phaseExerciseOverrides,
-          [key]: exerciseId,
+  const handleSaveOverride = (
+    phase: number,
+    slotId: string,
+    exerciseId: string,
+    location?: WorkoutLocation
+  ) => {
+    mutateState((prev) => {
+      const loc: WorkoutLocation =
+        location ?? prev.activeDraft?.location ?? prev.location ?? 'gym';
+      const key = getOverrideKey(loc, phase, slotId);
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          phaseExerciseOverrides: {
+            ...prev.settings.phaseExerciseOverrides,
+            [key]: exerciseId,
+          },
         },
-      },
-    }));
+      };
+    });
   };
 
   const handleAddCustomExercise = (ex: ExerciseDef) => {
@@ -477,9 +534,11 @@ export const App: React.FC<AppProps> = ({
     notes: string;
     phase1Decision?: 'repeat' | 'advance_phase2';
   }) => {
-    const draft = stateRef.current.activeDraft;
+    const current = stateRef.current;
+    const draft = current.activeDraft;
     if (!draft) return;
-    const presc = getDayPrescription(draft.week, draft.day);
+    const loc: WorkoutLocation = draft.location ?? current.location ?? 'gym';
+    const presc = getDayPrescription(draft.week, draft.day, loc);
 
     let totalTonnage = 0;
     let totalReps = 0;
@@ -522,6 +581,7 @@ export const App: React.FC<AppProps> = ({
       phase: draft.phase,
       week: draft.week,
       day: draft.day,
+      location: loc,
       title: presc.title,
       durationMin: safeDurationMin,
       sessionRpe: safeSessionRpe,
@@ -555,6 +615,7 @@ export const App: React.FC<AppProps> = ({
       };
     });
 
+    setShowGpp(false);
     setInWorkout(false);
     setTab('today');
   };
@@ -584,6 +645,7 @@ export const App: React.FC<AppProps> = ({
   ) => {
     const created: GppLogEntry = {
       ...entry,
+      location: entry.location ?? stateRef.current.location,
       durationMin: Number.isFinite(entry.durationMin)
         ? Math.max(0, entry.durationMin)
         : 0,
@@ -737,6 +799,7 @@ export const App: React.FC<AppProps> = ({
         onUpdateDraft={handleUpdateDraft}
         onSaveOverride={handleSaveOverride}
         onAddCustomExercise={handleAddCustomExercise}
+        onSwitchLocation={handleSwitchWorkoutLocation}
         onFinishSession={handleFinishSession}
         onExit={() => setInWorkout(false)}
       />
@@ -783,93 +846,113 @@ export const App: React.FC<AppProps> = ({
         </div>
       )}
 
-      {tab === 'today' && (
-        <TodayView
-          state={state}
-          isOnline={isOnline}
-          onStartNextWorkout={() => startWorkout(state.cursor.week, state.cursor.day)}
-          onResumeDraft={() => setInWorkout(true)}
-          onDiscardDraft={handleDiscardDraft}
-          onAnswer24hFlare={handleAnswer24hFlare}
-          onOpenGpp={() => setTab('gpp')}
-          onOpenProgram={() => setTab('program')}
-        />
-      )}
-
-      {tab === 'gpp' && (
+      {showGpp ? (
         <GppView
           state={state}
           onLogGpp={handleLogGpp}
           onDeleteGpp={handleDeleteGpp}
           onUpdateActiveGppTimer={handleUpdateActiveGppTimer}
+          onBack={() => setShowGpp(false)}
         />
+      ) : (
+        <>
+          {tab === 'today' && (
+            <TodayView
+              state={state}
+              isOnline={isOnline}
+              onSetLocation={(loc) =>
+                mutateState((prev) =>
+                  prev.location === loc ? prev : { ...prev, location: loc }
+                )
+              }
+              onStartNextWorkout={() =>
+                startWorkout(state.cursor.week, state.cursor.day)
+              }
+              onResumeDraft={() => {
+                setShowGpp(false);
+                setInWorkout(true);
+              }}
+              onDiscardDraft={handleDiscardDraft}
+              onAnswer24hFlare={handleAnswer24hFlare}
+              onOpenGpp={() => setShowGpp(true)}
+              onOpenProgram={() => {
+                setShowGpp(false);
+                setTab('more');
+              }}
+            />
+          )}
+
+          {tab === 'progress' && (
+            <ProgressView
+              state={state}
+              onAnswer24hFlare={handleAnswer24hFlare}
+              onDeleteSession={handleDeleteSession}
+            />
+          )}
+
+          {tab === 'more' && (
+            <ProgramSettingsView
+              state={state}
+              isOnline={isOnline}
+              syncing={syncing}
+              lastSyncMessage={lastSyncMessage}
+              unsyncedCount={unsyncedCount}
+              onStartSpecificDay={startWorkout}
+              onSetCursor={(week, day) =>
+                mutateState((prev) => ({
+                  ...prev,
+                  cursor: { ...prev.cursor, week, day },
+                }))
+              }
+              onUpdateSettings={handleUpdateSettings}
+              onManualSync={handleManualSync}
+              onTestWebhook={handleTestWebhook}
+              onBackfillUnsynced={handleBackfillUnsynced}
+              onImportState={(next) => {
+                clearRetryTimer();
+                retryCountRef.current = 0;
+                mutateState((prev) => ({
+                  ...next,
+                  syncQueue: [],
+                  settings: {
+                    ...next.settings,
+                    sheetsWebhookUrl: prev.settings.sheetsWebhookUrl,
+                    sheetsSecretToken: prev.settings.sheetsSecretToken,
+                  },
+                }));
+                setShowGpp(false);
+                setInWorkout(false);
+              }}
+              onResetAllData={() => {
+                clearRetryTimer();
+                retryCountRef.current = 0;
+                mutateState(() => createInitialState());
+                setShowGpp(false);
+                setInWorkout(false);
+                setLastSyncMessage(null);
+              }}
+            />
+          )}
+        </>
       )}
 
-      {tab === 'progress' && (
-        <ProgressView
-          state={state}
-          onAnswer24hFlare={handleAnswer24hFlare}
-          onDeleteSession={handleDeleteSession}
-        />
-      )}
-
-      {tab === 'program' && (
-        <ProgramSettingsView
-          state={state}
-          isOnline={isOnline}
-          syncing={syncing}
-          lastSyncMessage={lastSyncMessage}
-          unsyncedCount={unsyncedCount}
-          onStartSpecificDay={startWorkout}
-          onSetCursor={(week, day) =>
-            mutateState((prev) => ({
-              ...prev,
-              cursor: { ...prev.cursor, week, day },
-            }))
-          }
-          onUpdateSettings={handleUpdateSettings}
-          onManualSync={handleManualSync}
-          onTestWebhook={handleTestWebhook}
-          onBackfillUnsynced={handleBackfillUnsynced}
-          onImportState={(next) => {
-            clearRetryTimer();
-            retryCountRef.current = 0;
-            mutateState((prev) => ({
-              ...next,
-              syncQueue: [],
-              settings: {
-                ...next.settings,
-                sheetsWebhookUrl: prev.settings.sheetsWebhookUrl,
-                sheetsSecretToken: prev.settings.sheetsSecretToken,
-              },
-            }));
-            setInWorkout(false);
-          }}
-          onResetAllData={() => {
-            clearRetryTimer();
-            retryCountRef.current = 0;
-            mutateState(() => createInitialState());
-            setInWorkout(false);
-            setLastSyncMessage(null);
-          }}
-        />
-      )}
-
-      {/* iOS-friendly Bottom Navigation Bar */}
+      {/* Calm 3-Tab iOS Bottom Navigation Bar */}
       <nav className="fixed bottom-0 left-0 right-0 z-30 bg-[#12151c]/95 backdrop-blur-md border-t border-[#232836] safe-bottom">
-        <div className="max-w-lg mx-auto grid grid-cols-4 px-2 pt-2 pb-1">
+        <div className="max-w-lg mx-auto grid grid-cols-3 px-2 pt-2 pb-1">
           {[
             { id: 'today' as NavTab, label: 'Today', Icon: Dumbbell },
-            { id: 'gpp' as NavTab, label: 'GPP', Icon: Timer },
             { id: 'progress' as NavTab, label: 'Progress', Icon: BarChart3 },
-            { id: 'program' as NavTab, label: 'Program', Icon: Calendar },
+            { id: 'more' as NavTab, label: 'More', Icon: SlidersHorizontal },
           ].map(({ id, label, Icon }) => {
-            const active = tab === id;
+            const active = showGpp ? id === 'today' : tab === id;
             return (
               <button
                 key={id}
                 type="button"
-                onClick={() => setTab(id)}
+                onClick={() => {
+                  setShowGpp(false);
+                  setTab(id);
+                }}
                 className={`flex flex-col items-center gap-1 py-1.5 rounded-2xl transition ${
                   active ? 'text-[#f43f5e]' : 'text-gray-400 hover:text-gray-200'
                 }`}

@@ -1,4 +1,9 @@
-import type { CompletedSession, GppLogEntry, SyncQueueItem } from '../types';
+import type {
+  CompletedSession,
+  GppLogEntry,
+  SyncQueueItem,
+  WorkoutLocation,
+} from '../types';
 import { LOAD_TYPE_LABELS } from '../data/exercises';
 import CODE_GS_SCRIPT from '../../google-sheets/Code.gs?raw';
 
@@ -14,8 +19,13 @@ function formatFlare24hForSheets(
   return 'PENDING';
 }
 
+function formatLocationForSheets(location?: WorkoutLocation): 'Gym' | 'Home' {
+  return location === 'home' ? 'Home' : 'Gym';
+}
+
 export function buildSessionSyncItem(session: CompletedSession): SyncQueueItem {
   const ts = new Date(session.completedAt).toISOString();
+  const locationLabel = formatLocationForSheets(session.location);
   const workoutRows = session.exercises.flatMap((ex) =>
     ex.sets
       .filter((set) => set.completed)
@@ -41,6 +51,7 @@ export function buildSessionSyncItem(session: CompletedSession): SyncQueueItem {
           e1rm: set.e1rm ?? '',
           tonnage,
           painFlag: ex.painFlag ? 'YES' : 'NO',
+          location: locationLabel,
         };
       })
   );
@@ -64,6 +75,7 @@ export function buildSessionSyncItem(session: CompletedSession): SyncQueueItem {
         functionOk: session.functionOk ? 'YES' : 'LIMITED',
         flare24h: formatFlare24hForSheets(session.flare24h),
         notes: session.notes,
+        location: locationLabel,
       },
       workoutRows,
     },
